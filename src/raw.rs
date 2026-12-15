@@ -13,7 +13,7 @@ pub struct Layout {
     pub name_order: Vec<usize>,
 }
 
-pub fn version(major: u8) -> u64 {
+fn version(major: u8) -> u64 {
     match major {
         11 | 12 => 5,
         13 => 7,
@@ -87,23 +87,23 @@ impl Layout {
 
         let mut header = vec![magic, v | flags];
         if v >= 7 {
-            header.push(0);
-        } // BinaryIdsSize
+            header.push(0); // BinaryIdsSize
+        }
         header.extend([n as u64, 0, (counters.len() / 8) as u64, 0]);
         if v >= 9 {
-            header.extend([0; 2]);
-        } // bitmap size and padding
+            header.extend([0; 2]); // bitmap size and padding
+        }
         if v >= 11 {
-            header.extend([0; 3]);
-        } // uniform counters
+            header.extend([0; 3]); // uniform counters
+        }
         header.extend([names.len() as u64, delta as u64]);
         if v >= 9 {
-            header.push(0);
-        } // BitmapDelta
+            header.push(0); // BitmapDelta
+        }
         header.push(0); // NamesDelta
         if v >= 10 {
-            header.extend([0; 2]);
-        } // vtables and their names
+            header.extend([0; 2]); // vtables and their names
+        }
         header.push(if v >= 10 { 2 } else { 1 }); // ValueKindLast
 
         let mut out: Vec<_> = header.into_iter().flat_map(word).collect();

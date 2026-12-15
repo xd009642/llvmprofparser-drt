@@ -61,6 +61,15 @@ fn level_matters(tc: TestCase) {
     assert!(profile.compare(&other).is_err());
 }
 
+/// A flag that changes counter interpretation cannot disappear in projection.
+#[hegel::test(test_cases = 2000)]
+fn unexpected_entry_first(tc: TestCase) {
+    let (profile, _) = generate::draw(&tc, 23, Scenario::Standard, Some(Level::FrontEnd));
+    let text = format!(":ir\n:entry_first\n{}", profile.proftext());
+    let parsed = llvm_profparser::parse_bytes(text.as_bytes()).expect("entry-first IR profile");
+    assert!(Profile::from_parser(&parsed).is_err());
+}
+
 /// A truncated LLVM export must never be accepted as a shorter vector.
 #[hegel::test(test_cases = 2000)]
 fn truncated_export(tc: TestCase) {
@@ -99,7 +108,7 @@ fn llvm_reads_raw_layouts() -> Result<()> {
         for is_32_bit in [false, true] {
             for big_endian in [false, true] {
                 for compress in [false, true] {
-                    for len in [127, 128] {
+                    for len in [126, 127, 128] {
                         let model = Profile {
                             level: Level::CsIr,
                             records: vec![
@@ -120,7 +129,7 @@ fn llvm_reads_raw_layouts() -> Result<()> {
                             big_endian,
                             compress,
                             counter_order: vec![1, 0],
-                            name_order: vec![1, 0],
+                            name_order: if len == 126 { vec![0, 1] } else { vec![1, 0] },
                         };
                         fs::write(&path, layout.profraw(*major, &model)?)?;
                         let observed = llvm.read(&path, &dir.path().join("export"))?;
