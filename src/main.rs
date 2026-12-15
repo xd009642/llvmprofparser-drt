@@ -1,0 +1,200 @@
+mod generate;
+mod llvm;
+mod profile;
+mod raw;
+
+use anyhow::{Context, Result, ensure};
+use clap::Parser;
+use generate::Scenario;
+use hegel::{Hegel, Phase, Settings};
+use llvm::{Llvm, SUPPORTED};
+use profile::{Level, Profile};
+use raw::Layout;
+use std::{
+    fs,
+    num::NonZeroU64,
+    panic,
+    path::{Path, PathBuf},
+};
+
+/// Differentially test llvm-profparser against installed LLVM tools.
+#[derive(Parser)]
+struct Args {
+    /// Print available and missing llvm-profdata versions.
+    #[arg(long)]
+    list: bool,
+    /// LLVM majors to require (default all supported, 11 through 23).
+    #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(u8).range(11..=23))]
+    llvm: Vec<u8>,
+    /// Prefer this llvm-profdata executable (repeatable, version auto-detected).
+    #[arg(long)]
+    profdata: Vec<PathBuf>,
+    /// Number of generated profiles per LLVM major.
+    #[arg(long, default_value = "100")]
+    cases: NonZeroU64,
+    /// Reuse the same Hegel generation seed.
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Report the first failing input without minimizing it.
+    #[arg(long)]
+    no_shrink: bool,
+    /// Replay a Hegel blob with the same --llvm, --scenario and --level.
+    #[arg(long)]
+    replay: Option<String>,
+    #[arg(long, value_enum, default_value_t)]
+    scenario: Scenario,
+    /// Restrict generation to one instrumentation level (default random).
+    #[arg(long, value_enum)]
+    level: Option<Level>,
+    /// Keep the last case per LLVM major under a new directory.
+    #[arg(long)]
+    save: Option<PathBuf>,
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(msg) = payload.downcast_ref::<String>() {
+        msg
+    } else if let Some(msg) = payload.downcast_ref::<&str>() {
+        msg
+    } else {
+        "non-string panic"
+    }
+}
+
+fn check_file(llvm: &Llvm, dir: &Path, filename: &str, model: &Profile) -> Result<()> {
+    let input = dir.join(filename);
+    let reference = llvm
+        .read(&input, &dir.join(format!("{filename}.llvm.txt")))
+        .context("reading with LLVM")?;
+    model
+        .compare(&reference)
+        .context("LLVM disagrees with generated profile")?;
+    let parsed = panic::catch_unwind(|| llvm_profparser::parse(&input))
+        .map_err(|e| anyhow::anyhow!("llvm-profparser panicked: {}", panic_message(&*e)))?
+        .context("reading with llvm-profparser")?;
+    let actual = Profile::from_parser(&parsed).context("invalid llvm-profparser record")?;
+    reference
+        .compare(&actual)
+        .context("llvm-profparser disagrees with LLVM")
+}
+
+fn check_case(llvm: &Llvm, dir: &Path, model: &Profile, layout: &Layout) -> Result<()> {
+    let text = dir.join("case.proftext");
+    fs::write(&text, model.proftext())?;
+    fs::write(dir.join("case.profraw"), layout.profraw(llvm.major, model)?)?;
+    llvm.write_indexed(&text, &dir.join("case.profdata"))?;
+
+    let mut failures = Vec::new();
+    for filename in ["case.proftext", "case.profdata", "case.profraw"] {
+        if let Err(err) = check_file(llvm, dir, filename, model) {
+            failures.push(format!("{filename}: {err:#}"));
+        }
+    }
+    ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+fn run(llvm: &Llvm, args: &Args, seed: u64) -> Result<()> {
+    let mut settings = Settings::new()
+        .database(None)
+        .seed(Some(seed))
+        .test_cases(args.cases.get())
+        .report_multiple_failures(false)
+        .print_blob(true);
+    if args.no_shrink {
+        settings = settings.phases([Phase::Generate]);
+    }
+    let mut cases = 0;
+    let mut last = None;
+    let mut runner = Hegel::new(|tc| {
+        let (model, layout) = generate::draw(&tc, llvm.major, args.scenario, args.level);
+        // Fresh files prevent a failed merge from leaving a previous
+        // case's indexed data next to the current text and raw files.
+        let temp = match &args.save {
+            Some(root) => tempfile::tempdir_in(root),
+            None => tempfile::tempdir(),
+        }
+        .expect("create profile scratch directory");
+        let dir = last.insert(temp);
+        if let Err(err) = check_case(llvm, dir.path(), &model, &layout) {
+            panic!("LLVM {} {layout:?}: {err:#}", llvm.major);
+        }
+        cases += 1;
+    })
+    .settings(settings);
+    if let Some(blob) = &args.replay {
+        runner = runner.reproduce_failure(blob);
+    }
+    // Hegel reports a minimized failure by unwinding. Still exercise later
+    // majors, and fail the overall process if any major failed.
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| runner.run()));
+    if let (Some(root), Some(dir)) = (&args.save, last) {
+        fs::rename(dir.path(), root.join(format!("llvm-{}", llvm.major)))?;
+    }
+    if let Err(payload) = result {
+        anyhow::bail!("{}", panic_message(&*payload));
+    }
+    ensure!(cases > 0, "Hegel ran no cases");
+    println!(
+        "LLVM {} passed {cases} cases ({} files)",
+        llvm.major,
+        cases * 3
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let tools = llvm::discover(&args.profdata)?;
+    let mut versions: Vec<_> = if args.llvm.is_empty() {
+        SUPPORTED.collect()
+    } else {
+        args.llvm.clone()
+    };
+    versions.sort_unstable();
+    versions.dedup();
+    if args.list {
+        for major in versions {
+            if let Some(path) = tools.get(&major) {
+                println!("LLVM {major}  {}", path.display());
+            } else {
+                println!("LLVM {major}  missing");
+            }
+        }
+        return Ok(());
+    }
+    let missing: Vec<_> = versions.iter().filter(|v| !tools.contains_key(v)).collect();
+    ensure!(
+        missing.is_empty(),
+        "missing llvm-profdata for LLVM {missing:?}. Use --profdata PATH or select versions with --llvm"
+    );
+    let seed = args
+        .seed
+        .unwrap_or_else(|| getrandom::u64().expect("OS random seed"));
+    println!(
+        "Hegel seed {seed}, scenario {:?}, level {:?}",
+        args.scenario, args.level
+    );
+    if let Some(root) = &args.save {
+        fs::create_dir(root).with_context(|| format!("creating {}", root.display()))?;
+    }
+    let mut failures = Vec::new();
+    for major in versions {
+        let llvm = Llvm {
+            major,
+            binary: &tools[&major],
+        };
+        if let Err(e) = run(&llvm, &args, seed) {
+            eprintln!("LLVM {major} failed: {e:#}");
+            failures.push(major);
+        }
+    }
+    ensure!(
+        failures.is_empty(),
+        "failures on LLVM {failures:?}, seed {seed}"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
