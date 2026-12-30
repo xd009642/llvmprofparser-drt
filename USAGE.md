@@ -13,9 +13,10 @@ cargo run --locked -- --llvm 23 --profdata /path/to/llvm-profdata --scenario raw
 ```
 
 The default run requires LLVM 11–23 and tries 100 cases per major.
-Use `--llvm` for a subset. The full CLI test in `cargo test` requires all
-13 tools. The raw layout test in `cargo test --bin llvmprofparser-drt`
-uses each available major and requires at least one.
+Use `--llvm` for a subset. The CLI test uses whichever majors are installed
+and skips when none are present. The raw layout test in
+`cargo test --bin llvmprofparser-drt` uses each available major and requires
+at least one.
 
 ## What gets checked
 
@@ -34,12 +35,28 @@ The generator covers front-end, IR and context-sensitive IR counters.
 It does not generate value sites, sample or memory profiles, byte coverage,
 MC/DC bitmaps or GPU uniform counters.
 
+## Regression benchmark
+
+`scripts/regression.sh` runs every scenario and instrumentation level against
+each installed LLVM major for a fixed seed and compares the pass/fail matrix
+with `scripts/expected-failures.txt`. It exits non-zero on any deviation and
+writes the matrix to `target/regression-results.txt`. Keep the expected-failure
+file empty while the checker is green; add an entry only while a parser bug is
+being fixed, and the script will complain once it starts passing again.
+
+```sh
+scripts/regression.sh
+LLVMS=11,23 CASES=3 scripts/regression.sh
+```
+
 ## Reproducing a failure
 
 Hegel shrinks failures by default. Pass the string printed inside
 `#[hegel::reproduce_failure("…")]` to `--replay` with the same scenario,
 level selection and failing major. For example, this replays a one-counter
-IR profile with the pinned generator.
+IR profile with the pinned generator. This blob was captured against
+`eda7eaf`, so it now reports a replay error rather than a counterexample;
+use it only to see the invocation shape.
 
 ```sh
 cargo run --locked -- --llvm 11 --replay AXic42QAAi5GIMEIpVgY4EIMjIwwBhgCAAcgAEE= --save example
@@ -53,11 +70,14 @@ after the run. With `--save DIR` the tool requires a new directory and keeps
 only the last case per major in `DIR/llvm-N`, with all three profiles and
 their corresponding `*.llvm.txt` exports.
 
-## Findings with llvm-profparser eda7eaf
+## Historical findings
 
-Each row gives flags to add to `cargo run --locked -- --seed 1 --cases 10 --no-shrink`.
-The ranges describe the installed tools tested here. These cases intentionally
-remain visible to the differential checker.
+The checker found a series of parser bugs that are now fixed. The table keeps
+them as documentation of the bug classes and the flags that expose them; every
+row passes against llvm-profparser `04a5a45` and is guarded by
+`scripts/regression.sh`. Each row gives flags to add to
+`cargo run --locked -- --seed 1 --cases 10 --no-shrink`; the ranges are the LLVM
+majors where the disagreement was observed.
 
 | Flags | LLVM majors | Observed disagreement |
 | --- | --- | --- |
