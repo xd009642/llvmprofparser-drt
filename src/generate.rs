@@ -232,7 +232,7 @@ pub fn draw(
         shuffled
     };
     let layout = Layout {
-        is_32_bit: scenario == Scenario::Raw32,
+        is_32_bit: scenario == Scenario::Raw32 || tc.draw(gs::booleans()),
         big_endian,
         compress: tc.draw(gs::booleans()),
         counter_order: if scenario == Scenario::CounterOrder {
@@ -314,7 +314,7 @@ pub fn draw_merge(
                 shuffled
             };
             Layout {
-                is_32_bit: scenario == Scenario::Raw32,
+                is_32_bit: scenario == Scenario::Raw32 || tc.draw(gs::booleans()),
                 big_endian: tc.draw(gs::booleans()),
                 compress: tc.draw(gs::booleans()),
                 counter_order: if scenario == Scenario::CounterOrder {
