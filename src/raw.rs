@@ -26,6 +26,8 @@ pub struct Layout {
     /// Build IDs written to the raw binary-ID section (v7 and later). Each id
     /// is stored as a length-prefixed, 8-byte-aligned record.
     pub binary_ids: Vec<Vec<u8>>,
+    /// Number of vtable records (v10 and later). No vtable names are written.
+    pub vtables: usize,
 }
 
 fn version(major: u8) -> u64 {
@@ -111,6 +113,10 @@ impl Layout {
         let delta = n * record_size;
         let names = self.names(profile)?;
         assert!(
+            v >= 10 || self.vtables == 0,
+            "raw v{v} has no vtable section"
+        );
+        assert!(
             v >= 7 || self.binary_ids.is_empty(),
             "raw v{v} has no binary id section"
         );
@@ -160,7 +166,7 @@ impl Layout {
         }
         header.push(0); // NamesDelta
         if v >= 10 {
-            header.extend([0; 2]); // vtables and their names
+            header.extend([self.vtables as u64, 0]); // vtables and their names
         }
         header.push(if v >= 10 { 2 } else { 1 }); // ValueKindLast
 
@@ -325,6 +331,14 @@ impl Layout {
         }
         out.extend(names);
         out.resize(out.len().next_multiple_of(8), 0);
+        // VTableProfileData: u64 name hash, pointer-sized vtable address, u32
+        // size, padded to eight bytes. No vtable names follow.
+        for _ in 0..self.vtables {
+            out.extend(word(0));
+            out.extend(pointer(0x1000));
+            out.extend(u32_bytes(8));
+            out.resize(out.len().next_multiple_of(8), 0);
+        }
         for record in &profile.records {
             out.extend(value_blob(record));
         }

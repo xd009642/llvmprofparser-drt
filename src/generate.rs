@@ -63,6 +63,14 @@ fn draw_name_blocks(tc: &TestCase) -> NameBlocks {
     }
 }
 
+/// Raw vtable records exist from raw v10 (LLVM 19).
+fn draw_vtables(tc: &TestCase, major: u8) -> usize {
+    if major < 19 || !tc.draw(gs::booleans()) {
+        return 0;
+    }
+    tc.draw(gs::integers::<usize>().max_value(3))
+}
+
 /// Raw binary IDs (build IDs) exist from raw v7 (LLVM 13).
 fn draw_binary_ids(tc: &TestCase, major: u8) -> Vec<Vec<u8>> {
     if major < 13 || !tc.draw(gs::booleans()) {
@@ -247,6 +255,7 @@ pub fn draw(
         },
         name_blocks: draw_name_blocks(tc),
         binary_ids: draw_binary_ids(tc, major),
+        vtables: draw_vtables(tc, major),
     };
     (
         Profile {
@@ -329,6 +338,7 @@ pub fn draw_merge(
                 },
                 name_blocks: draw_name_blocks(tc),
                 binary_ids: draw_binary_ids(tc, major),
+                vtables: draw_vtables(tc, major),
             }
         })
         .collect::<Vec<_>>();
