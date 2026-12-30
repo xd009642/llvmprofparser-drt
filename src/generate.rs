@@ -12,9 +12,11 @@ use clap::ValueEnum;
 use hegel::{TestCase, generators as gs};
 
 /// VARIANT_MASK_INSTR_ENTRY is not read by llvm-profparser yet, so drawing
-/// entry-first would fail every LLVM 12+ case. Flip once the reader fix lands;
-/// see "Open findings" in USAGE.md.
-const ENABLE_ENTRY_FIRST: bool = false;
+/// entry-first fails every LLVM 12+ case. Set `DRT_ENTRY_FIRST=1` to generate
+/// the disagreements; see FINDINGS.md.
+fn entry_first_enabled() -> bool {
+    std::env::var_os("DRT_ENTRY_FIRST").is_some()
+}
 
 /// Lengths at the word-packing and alignment boundaries of the raw and indexed
 /// bitmap sections. LLVM's text reader rejects 256 or more bytes per function.
@@ -206,18 +208,20 @@ pub fn draw_coverage(tc: &TestCase) -> (Profile, CoverageModel) {
         let counts = (0..counter_len)
             .map(|_| tc.draw(gs::integers::<u64>().max_value(1 << 20)))
             .collect::<Vec<_>>();
-        // An expression over two counters. Subtraction keeps the larger side
-        // on the left so the expected value stays non-negative.
+        // An expression over two counters. Subtraction keeps the larger side on
+        // the left so the expected value stays non-negative; `DRT_NEGATIVE_EXPRESSIONS`
+        // forces a negative subtract instead, see FINDINGS.md.
+        let negative = std::env::var_os("DRT_NEGATIVE_EXPRESSIONS").is_some();
         let mut expressions = Vec::new();
         if counter_len >= 2 && tc.draw(gs::booleans()) {
             let a = tc.draw(gs::integers::<usize>().max_value(counter_len - 1));
             let b = tc.draw(gs::integers::<usize>().max_value(counter_len - 1));
-            let (lhs, rhs) = if counts[a] >= counts[b] {
+            let (lhs, rhs) = if (counts[a] >= counts[b]) != negative {
                 (a, b)
             } else {
                 (b, a)
             };
-            let kind = if tc.draw(gs::booleans()) {
+            let kind = if negative || tc.draw(gs::booleans()) {
                 ExprKind::Subtract
             } else {
                 ExprKind::Add
@@ -305,7 +309,7 @@ pub fn draw(
         .unwrap_or_else(|| tc.draw(gs::sampled_from(&[Level::FrontEnd, Level::Ir, Level::CsIr])));
     let big_endian = tc.draw(gs::booleans());
     // LLVM only understands the entry-first variant bit from LLVM 12 on.
-    let entry_first = ENABLE_ENTRY_FIRST && major >= 12 && tc.draw(gs::booleans());
+    let entry_first = entry_first_enabled() && major >= 12 && tc.draw(gs::booleans());
     // RawInstrProfReader::MaxCounterValue in LLVM 18+ rejects larger counts.
     // getInstrMaxCountValue reserves the top two values on older releases.
     let max_count = if major >= 18 { 1 << 56 } else { u64::MAX - 2 };
@@ -417,7 +421,7 @@ pub fn draw_merge(
 ) -> (Vec<Profile>, Vec<Layout>) {
     let level = level
         .unwrap_or_else(|| tc.draw(gs::sampled_from(&[Level::FrontEnd, Level::Ir, Level::CsIr])));
-    let entry_first = ENABLE_ENTRY_FIRST && major >= 12 && tc.draw(gs::booleans());
+    let entry_first = entry_first_enabled() && major >= 12 && tc.draw(gs::booleans());
     // Keep sums far from the saturation boundary so merge semantics do not
     // depend on the LLVM release's MaxCounterValue.
     let max_count = 1u64 << 32;
