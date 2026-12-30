@@ -123,6 +123,9 @@ majors where the disagreement was observed.
 
 ## Open findings
 
+`FINDINGS.md` collects these as standalone reports and `scripts/findings.sh`
+reproduces them.
+
 These reproduce against the current llvm-profparser but are not fixed, so they
 are not drawn by the default generator and the regression stays green. Flip
 `ENABLE_ENTRY_FIRST` in `src/generate.rs` once the parser side lands.
