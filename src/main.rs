@@ -13,10 +13,12 @@ use llvm::{Llvm, SUPPORTED};
 use profile::{Level, Profile};
 use raw::Layout;
 use std::{
+    collections::BTreeMap,
     fs,
     num::NonZeroU64,
     panic,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 /// Differentially test llvm-profparser against installed LLVM tools.
@@ -131,21 +133,77 @@ fn check_merge(llvm: &Llvm, dir: &Path, profiles: &[Profile], layouts: &[Layout]
         .context("LLVM and llvm-profparser disagree on the merged profile")
 }
 
-/// Build a synthetic coverage-mapping object plus a profile and compare the
-/// parser's region counts with the generated model.
-fn check_coverage(dir: &Path, profile: &Profile, model: &CoverageModel) -> Result<()> {
+/// Region counts `(function, line_start, column_start, line_end, column_end)`
+/// from `llvm-cov export` over the generated object and profdata.
+fn llvm_cov_counts(
+    llvm: &Llvm,
+    dir: &Path,
+    text: &Path,
+    object: &Path,
+) -> Result<BTreeMap<(String, u64, u64, u64, u64), u64>> {
+    let profdata = dir.join("coverage.profdata");
+    llvm.write_indexed(text, &profdata)?;
+    let export = llvm.cov().context("no llvm-cov next to llvm-profdata")?;
+    let output = Command::new(&export)
+        .args(["export", "-instr-profile"])
+        .arg(&profdata)
+        .arg(object)
+        .output()
+        .with_context(|| format!("running {}", export.display()))?;
+    ensure!(
+        output.status.success(),
+        "llvm-cov export failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let mut counts = BTreeMap::new();
+    for function in json["data"][0]["functions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some(name) = function["name"].as_str() else {
+            continue;
+        };
+        for region in function["regions"].as_array().into_iter().flatten() {
+            let values = region.as_array().context("region is not an array")?;
+            let value = |i: usize| values.get(i).and_then(serde_json::Value::as_u64);
+            if let (Some(ls), Some(cs), Some(le), Some(ce), Some(count)) =
+                (value(0), value(1), value(2), value(3), value(4))
+            {
+                counts.insert((name.to_string(), ls, cs, le, ce), count);
+            }
+        }
+    }
+    Ok(counts)
+}
+
+/// Build a synthetic coverage-mapping object plus a profile and check the
+/// parser's region counts against the generated model and `llvm-cov export`.
+fn check_coverage(llvm: &Llvm, dir: &Path, profile: &Profile, model: &CoverageModel) -> Result<()> {
     let object = dir.join("coverage.o");
     fs::write(&object, model.object(profile)?)?;
     let text = dir.join("coverage.proftext");
     fs::write(&text, profile.proftext())?;
+
     let parsed = panic::catch_unwind(|| llvm_profparser::parse(&text))
         .map_err(|e| anyhow::anyhow!("llvm-profparser panicked: {}", panic_message(&*e)))?
         .context("parsing generated profile")?;
-    let objects = [object];
+    let objects = [object.clone()];
     let report = llvm_profparser::CoverageMapping::new(&objects, &parsed, false)
         .context("loading coverage mapping")?
         .generate_report()
         .context("generating coverage report")?;
+
+    // LLVM's export is the independent oracle, but older llvm-cov releases
+    // crash inside LLVM on minimal synthetic objects, so it is only used where
+    // it is reliable.
+    let llvm_counts = if llvm.major >= 23 {
+        Some(llvm_cov_counts(llvm, dir, &text, &object)?)
+    } else {
+        None
+    };
+
     for function in &model.functions {
         // A regionless function never enters the report.
         if function.regions.is_empty() {
@@ -171,6 +229,21 @@ fn check_coverage(dir: &Path, profile: &Profile, model: &CoverageModel) -> Resul
                 "{} region {location:?}: expected {expected}, got {actual}",
                 record.name
             );
+            let key = (
+                record.name.clone(),
+                region.line_start,
+                region.column_start,
+                region.line_end,
+                region.column_end,
+            );
+            if let Some(counts) = &llvm_counts {
+                let observed = counts.get(&key).copied();
+                ensure!(
+                    observed == Some(expected as u64),
+                    "llvm-cov {} region {location:?}: expected {expected}, got {observed:?}",
+                    record.name
+                );
+            }
         }
     }
     Ok(())
@@ -199,7 +272,7 @@ fn run(llvm: &Llvm, args: &Args, seed: u64) -> Result<()> {
         let dir = last.insert(temp);
         let checked = if args.coverage {
             let (profile, model) = generate::draw_coverage(&tc);
-            check_coverage(dir.path(), &profile, &model)
+            check_coverage(llvm, dir.path(), &profile, &model)
                 .map_err(|err| format!("LLVM {} coverage: {err:#}", llvm.major))
         } else if args.inputs == 1 {
             let (model, layout) = generate::draw(&tc, llvm.major, args.scenario, args.level);

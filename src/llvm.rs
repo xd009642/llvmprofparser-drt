@@ -111,6 +111,23 @@ impl Llvm<'_> {
         self.merge(&[text], indexed, "-binary")
     }
 
+    /// The `llvm-cov` shipped next to this `llvm-profdata`, when present. Its
+    /// export is the coverage-mapping oracle.
+    pub fn cov(&self) -> Option<PathBuf> {
+        let name = self.binary.file_name()?.to_str()?;
+        let cov_name = name.replace("profdata", "cov");
+        let sibling = self.binary.with_file_name(&cov_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+        // Discovered tools can be bare names resolved through PATH.
+        std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(&cov_name))
+                .find(|candidate| candidate.is_file())
+        })
+    }
+
     pub fn read(&self, path: &Path, scratch: &Path) -> Result<Profile> {
         self.merge(&[path], scratch, "-text")?;
         Profile::from_llvm(&fs::read_to_string(scratch)?)

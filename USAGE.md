@@ -12,6 +12,7 @@ cargo run --locked -- --llvm 18,19,20,21,22,23 --cases 1000
 cargo run --locked -- --llvm 23 --profdata /path/to/llvm-profdata --scenario raw32
 cargo run --locked -- --llvm 23 --inputs 3 --cases 20
 cargo run --locked -- --llvm 23 --scenario value-sites --cases 20
+cargo run --locked -- --coverage --cases 100 --llvm 23
 ```
 
 The default run requires LLVM 11–23 and tries 100 cases per major.
@@ -50,6 +51,20 @@ same functions, with per-input layouts and counters. LLVM merges them to a
 `.profdata` and the tool compares `llvm-profparser::merge_profiles` against
 LLVM's answer. Counter sums stay far from the saturation boundary so a
 disagreement is structural rather than a saturation-policy difference.
+
+## Coverage mapping
+
+`--coverage` generates an ELF object carrying synthetic `__llvm_covmap`,
+`__llvm_covfun` and `__llvm_prf_names` sections plus a matching profile, then
+checks every generated region's execution count from
+`CoverageMapping::generate_report` against the model. On LLVM 23 and later the
+same object and a merged profdata are also cross-checked with `llvm-cov
+export`. Older `llvm-cov` releases crash inside LLVM on minimal synthetic
+objects, so their export is skipped and only the model check runs.
+
+```sh
+cargo run --locked -- --coverage --cases 100 --llvm 23
+```
 
 ## Regression benchmark
 

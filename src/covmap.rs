@@ -65,7 +65,7 @@ impl CoverageModel {
         table.extend_from_slice(&0i32.to_le_bytes());
         table.extend_from_slice(&(path_list.len() as i32).to_le_bytes());
         table.extend_from_slice(&0i32.to_le_bytes());
-        table.extend_from_slice(&5u32.to_le_bytes()); // format version
+        table.extend_from_slice(&6u32.to_le_bytes()); // format version
         table.extend_from_slice(&path_list);
         table.resize(table.len().next_multiple_of(8), 0);
         let hash = {
