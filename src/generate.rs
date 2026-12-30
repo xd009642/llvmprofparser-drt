@@ -202,7 +202,7 @@ pub fn draw(
             mem_op_sizes: value_sites(),
             indirect_callsites: Vec::new(),
         });
-        if scenario == Scenario::SharedName && i == 0 {
+        if scenario == Scenario::SharedName && tc.draw(gs::booleans()) {
             records.push(Record {
                 name,
                 hash: hash ^ 1,
@@ -298,7 +298,7 @@ pub fn draw_merge(
             0
         };
         shapes.push((name.clone(), hash, counter_len, bitmap_len, value_sites));
-        if scenario == Scenario::SharedName && i == 0 {
+        if scenario == Scenario::SharedName && tc.draw(gs::booleans()) {
             shapes.push((name, hash ^ 1, counter_len, bitmap_len, value_sites));
         }
     }

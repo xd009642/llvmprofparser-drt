@@ -32,7 +32,14 @@ fn generated_hashes_respect_context_flag(tc: TestCase) {
     for r in &p.records {
         assert!(r.hash >> 60 == 0 || (r.hash >> 60 == 1 && p.level == Level::CsIr));
     }
-    assert_ne!(p.records[0].hash, p.records[1].hash);
+    // Structural variants of one function keep distinct hashes.
+    for (i, a) in p.records.iter().enumerate() {
+        for b in &p.records[i + 1..] {
+            if a.name == b.name {
+                assert_ne!(a.hash, b.hash);
+            }
+        }
+    }
 }
 
 /// LLVM may reorder records but must preserve multiplicity and structural variants.
