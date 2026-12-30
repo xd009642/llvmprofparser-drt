@@ -34,14 +34,16 @@ Record order can change in an indexed hash table. Function names, structural
 hashes, record multiplicity, counter order and values, and instrumentation
 level must match. Each parser name reference must match LLVM's MD5 convention.
 The generator covers front-end, IR and context-sensitive IR counters, MC/DC
-bitmaps on LLVM 18 and later (raw v9, indexed v11), and memory-operation value
-sites under `--scenario value-sites`. Bitmap bytes and value entries are
-compared directly; the bitmap compact/truth-table storage encoding is a
-version detail and is not compared. It does not generate indirect-call value
-sites, sample or memory profiles, byte coverage, vtables, binary IDs or GPU
-uniform counters. The model carries entry-first and the tool compares it, but
-generation is disabled until llvm-profparser reads the variant bit (see Open
-findings).
+bitmaps on LLVM 18 and later (raw v9, indexed v11), and memory-operation and
+indirect-call value sites under `--scenario value-sites`. Bitmap bytes and
+value entries are compared directly; the bitmap compact/truth-table storage
+encoding is a version detail and is not compared. Indirect targets name other
+generated functions or an unknown external callee; internal targets are
+skipped for big-endian raw on LLVM 11-17, which cannot resolve them. It does
+not generate sample or memory profiles, byte coverage, vtables, binary IDs or
+GPU uniform counters. The model carries entry-first and the tool compares it,
+but generation is disabled until llvm-profparser reads the variant bit (see
+Open findings).
 
 With `--inputs N` (N>1) each case instead generates N raw profiles over the
 same functions, with per-input layouts and counters. LLVM merges them to a
@@ -136,10 +138,11 @@ set `result.is_entry_first` from the bit in the raw reader, and pass it to
 
 `llvm-profparser` decodes value sites from text and raw profiles, but its
 indexed reader skips the per-function value block and leaves `data = None`. A
-`.profdata` written by LLVM from a profile with memory-operation value sites
-therefore reports `mem_op_sizes = []` where the matching `.proftext` and
-`.profraw` report the observed sizes. The `value-sites` scenario catches this
-on every LLVM major 11–23; text and raw agree with LLVM.
+`.profdata` written by LLVM from a profile with memory-operation or
+indirect-call value sites therefore reports `mem_op_sizes = []` and
+`indirect_callsites = []` where the matching `.proftext` and `.profraw` report
+the observations. The `value-sites` scenario catches this on every LLVM major
+11–23; text and raw agree with LLVM.
 
 ```sh
 cargo run --locked -- --llvm 23 --scenario value-sites --cases 1 --seed 1 --no-shrink --level front-end

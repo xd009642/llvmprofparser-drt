@@ -3,6 +3,9 @@ use anyhow::{Context, Result, bail, ensure};
 use llvm_profparser::instrumentation_profile::types::InstrumentationProfile;
 use std::fmt::Write;
 
+/// Spelling LLVM uses for an indirect-call target with no known function.
+const EXTERNAL_SYMBOL: &str = "** External Symbol **";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Level {
     FrontEnd,
@@ -17,6 +20,14 @@ pub struct ValueEntry {
     pub count: u64,
 }
 
+/// One indirect-call target observation. `name` is `None` for an external
+/// callee that has no instrumentation record in the profile.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IndirectEntry {
+    pub name: Option<String>,
+    pub count: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Record {
     pub name: String,
@@ -26,6 +37,8 @@ pub struct Record {
     pub bitmap_bytes: Vec<u8>,
     /// One entry list per memory-operation value site; empty without value data.
     pub mem_op_sizes: Vec<Vec<ValueEntry>>,
+    /// One entry list per indirect-call value site; empty without value data.
+    pub indirect_callsites: Vec<Vec<IndirectEntry>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +60,14 @@ pub fn name_ref(name: &str) -> u64 {
 /// LLVM orders a value site by count descending, then value ascending.
 pub fn canonicalize_site(site: &mut [ValueEntry]) {
     site.sort_unstable_by_key(|entry| (std::cmp::Reverse(entry.count), entry.value));
+}
+
+/// Indirect sites order by count descending, then target name hash ascending.
+pub fn canonicalize_indirect(site: &mut [IndirectEntry]) {
+    site.sort_unstable_by_key(|entry| {
+        let value = entry.name.as_deref().map(name_ref).unwrap_or(0);
+        (std::cmp::Reverse(entry.count), value)
+    });
 }
 
 fn parse_uint(text: &str) -> Result<u64> {
@@ -81,6 +102,7 @@ impl Profile {
             counts,
             bitmap_bytes,
             mem_op_sizes,
+            indirect_callsites,
         } in &self.records
         {
             writeln!(out, "{name}\n{hash}\n{}", counts.len()).expect("write to String");
@@ -93,16 +115,31 @@ impl Profile {
                     writeln!(out, "0x{byte:02x}").expect("write to String");
                 }
             }
-            if !mem_op_sizes.is_empty() {
-                // One value kind (IPVK_MemOPSize), then per-site entry counts
-                // and `size:count` pairs, matching LLVM's text layout.
-                writeln!(out, "1").expect("write to String");
-                writeln!(out, "1").expect("write to String");
-                writeln!(out, "{}", mem_op_sizes.len()).expect("write to String");
-                for site in mem_op_sizes {
-                    writeln!(out, "{}", site.len()).expect("write to String");
-                    for entry in site {
-                        writeln!(out, "{}:{}", entry.value, entry.count).expect("write to String");
+            let kinds =
+                usize::from(!indirect_callsites.is_empty()) + usize::from(!mem_op_sizes.is_empty());
+            if kinds > 0 {
+                // Indirect call sites are kind 0, memory-operation sizes kind 1.
+                writeln!(out, "{kinds}").expect("write to String");
+                if !indirect_callsites.is_empty() {
+                    writeln!(out, "0").expect("write to String");
+                    writeln!(out, "{}", indirect_callsites.len()).expect("write to String");
+                    for site in indirect_callsites {
+                        writeln!(out, "{}", site.len()).expect("write to String");
+                        for entry in site {
+                            let target = entry.name.as_deref().unwrap_or(EXTERNAL_SYMBOL);
+                            writeln!(out, "{target}:{}", entry.count).expect("write to String");
+                        }
+                    }
+                }
+                if !mem_op_sizes.is_empty() {
+                    writeln!(out, "1").expect("write to String");
+                    writeln!(out, "{}", mem_op_sizes.len()).expect("write to String");
+                    for site in mem_op_sizes {
+                        writeln!(out, "{}", site.len()).expect("write to String");
+                        for entry in site {
+                            writeln!(out, "{}:{}", entry.value, entry.count)
+                                .expect("write to String");
+                        }
                     }
                 }
             }
@@ -163,6 +200,7 @@ impl Profile {
                         .push(u8::try_from(parse_uint(byte)?).context("bitmap byte out of range")?);
                 }
             }
+            let mut indirect_callsites = Vec::new();
             let mut mem_op_sizes = Vec::new();
             if lines
                 .peek()
@@ -172,7 +210,6 @@ impl Profile {
                     .context("value kind count out of range")?;
                 for _ in 0..kinds {
                     let kind = parse_uint(lines.next().context("missing value kind")?)?;
-                    ensure!(kind == 1, "unexpected value kind {kind}");
                     let sites = usize::try_from(parse_uint(
                         lines.next().context("missing value site count")?,
                     )?)
@@ -182,19 +219,41 @@ impl Profile {
                             lines.next().context("missing value entry count")?,
                         )?)
                         .context("value entry count out of range")?;
-                        let mut site = Vec::with_capacity(entries);
-                        for _ in 0..entries {
-                            let entry = lines.next().context("missing value entry")?;
-                            let (value, count) = entry
-                                .split_once(':')
-                                .context("value entry is not `value:count`")?;
-                            site.push(ValueEntry {
-                                value: parse_uint(value)?,
-                                count: parse_uint(count)?,
-                            });
+                        match kind {
+                            0 => {
+                                let mut site = Vec::with_capacity(entries);
+                                for _ in 0..entries {
+                                    let entry = lines.next().context("missing value entry")?;
+                                    let (target, count) = entry
+                                        .rsplit_once(':')
+                                        .context("value entry is not `target:count`")?;
+                                    let name =
+                                        (target != EXTERNAL_SYMBOL).then(|| target.to_string());
+                                    site.push(IndirectEntry {
+                                        name,
+                                        count: parse_uint(count)?,
+                                    });
+                                }
+                                canonicalize_indirect(&mut site);
+                                indirect_callsites.push(site);
+                            }
+                            1 => {
+                                let mut site = Vec::with_capacity(entries);
+                                for _ in 0..entries {
+                                    let entry = lines.next().context("missing value entry")?;
+                                    let (value, count) = entry
+                                        .split_once(':')
+                                        .context("value entry is not `value:count`")?;
+                                    site.push(ValueEntry {
+                                        value: parse_uint(value)?,
+                                        count: parse_uint(count)?,
+                                    });
+                                }
+                                canonicalize_site(&mut site);
+                                mem_op_sizes.push(site);
+                            }
+                            other => bail!("unexpected value kind {other}"),
                         }
-                        canonicalize_site(&mut site);
-                        mem_op_sizes.push(site);
                     }
                 }
             }
@@ -204,6 +263,7 @@ impl Profile {
                 counts,
                 bitmap_bytes,
                 mem_op_sizes,
+                indirect_callsites,
             });
         }
         ensure!(!records.is_empty(), "LLVM produced no records");
@@ -236,11 +296,8 @@ impl Profile {
                 "incorrect name hash for {name:?}"
             );
             let mut mem_op_sizes = Vec::new();
+            let mut indirect_callsites = Vec::new();
             if let Some(data) = &record.record.data {
-                ensure!(
-                    data.indirect_callsites.is_empty(),
-                    "unexpected indirect value data for {name:?}"
-                );
                 mem_op_sizes = data
                     .mem_op_sizes
                     .iter()
@@ -256,6 +313,30 @@ impl Profile {
                         entries
                     })
                     .collect();
+                for site in &data.indirect_callsites {
+                    let mut entries = Vec::with_capacity(site.len());
+                    for entry in site {
+                        let target = if entry.value == 0 {
+                            None
+                        } else {
+                            Some(
+                                parsed
+                                    .symtab
+                                    .get(entry.value)
+                                    .with_context(|| {
+                                        format!("unresolved indirect target for {name:?}")
+                                    })?
+                                    .to_string(),
+                            )
+                        };
+                        entries.push(IndirectEntry {
+                            name: target,
+                            count: entry.count,
+                        });
+                    }
+                    canonicalize_indirect(&mut entries);
+                    indirect_callsites.push(entries);
+                }
             }
             records.push(Record {
                 name: name.into(),
@@ -263,6 +344,7 @@ impl Profile {
                 counts: record.counts().to_vec(),
                 bitmap_bytes: record.record.bitmap_bytes.clone(),
                 mem_op_sizes,
+                indirect_callsites,
             });
         }
         Ok(Self {

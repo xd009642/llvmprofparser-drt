@@ -1,6 +1,6 @@
 //! Generalizes the raw test builders in llvm-profparser's raw_profile.rs.
 //! Layout follows llvm/include/llvm/ProfileData/InstrProfData.inc.
-use crate::profile::{Level, Profile, ValueEntry, name_ref};
+use crate::profile::{Level, Profile, Record, name_ref};
 use flate2::{Compression, write::ZlibEncoder};
 use std::io::{self, Write};
 
@@ -141,32 +141,72 @@ impl Layout {
                 word(x).to_vec()
             }
         };
+        // Indirect targets are function addresses, truncated on 32-bit targets
+        // exactly as the reader widens them back to u64.
+        let address = |name: &str| -> u64 {
+            let hash = name_ref(name);
+            if self.is_32_bit {
+                u64::from(hash as u32)
+            } else {
+                hash
+            }
+        };
         // A value-profile block: `total_size`, kind count, then per kind the
         // site count, one byte per site and the (value, count) pairs.
-        let value_blob = |sites: &[Vec<ValueEntry>]| -> Vec<u8> {
-            if sites.is_empty() {
+        let value_blob = |record: &Record| -> Vec<u8> {
+            if record.indirect_callsites.is_empty() && record.mem_op_sizes.is_empty() {
                 return Vec::new();
             }
-            let counts: Vec<u8> = sites
-                .iter()
-                .map(|site| u8::try_from(site.len()).expect("bounded value entries"))
-                .collect();
-            let padding = counts.len().next_multiple_of(8) - counts.len();
-            let entries: usize = sites.iter().map(Vec::len).sum();
-            let size = 4 + 4 + 4 + 4 + counts.len() + padding + entries * 16;
-            let mut blob = Vec::with_capacity(size);
-            blob.extend(u32_bytes(size as u32));
-            blob.extend(u32_bytes(1)); // One kind
-            blob.extend(u32_bytes(1)); // IPVK_MemOPSize
-            blob.extend(u32_bytes(sites.len() as u32));
-            blob.extend(&counts);
-            blob.resize(blob.len() + padding, 0);
-            for site in sites {
-                for entry in site {
-                    blob.extend(word(entry.value));
-                    blob.extend(word(entry.count));
+            let mut body = Vec::new();
+            body.extend(u32_bytes(
+                (usize::from(!record.indirect_callsites.is_empty())
+                    + usize::from(!record.mem_op_sizes.is_empty())) as u32,
+            ));
+            if !record.indirect_callsites.is_empty() {
+                body.extend(u32_bytes(0)); // IPVK_IndirectCallTarget
+                let counts: Vec<u8> = record
+                    .indirect_callsites
+                    .iter()
+                    .map(|site| u8::try_from(site.len()).expect("bounded value entries"))
+                    .collect();
+                body.extend(u32_bytes(record.indirect_callsites.len() as u32));
+                body.extend(&counts);
+                body.resize(
+                    body.len() + (counts.len().next_multiple_of(8) - counts.len()),
+                    0,
+                );
+                for site in &record.indirect_callsites {
+                    for entry in site {
+                        let target = entry.name.as_deref().map(|name| address(name)).unwrap_or(0);
+                        body.extend(word(target));
+                        body.extend(word(entry.count));
+                    }
                 }
             }
+            if !record.mem_op_sizes.is_empty() {
+                body.extend(u32_bytes(1)); // IPVK_MemOPSize
+                let counts: Vec<u8> = record
+                    .mem_op_sizes
+                    .iter()
+                    .map(|site| u8::try_from(site.len()).expect("bounded value entries"))
+                    .collect();
+                body.extend(u32_bytes(record.mem_op_sizes.len() as u32));
+                body.extend(&counts);
+                body.resize(
+                    body.len() + (counts.len().next_multiple_of(8) - counts.len()),
+                    0,
+                );
+                for site in &record.mem_op_sizes {
+                    for entry in site {
+                        body.extend(word(entry.value));
+                        body.extend(word(entry.count));
+                    }
+                }
+            }
+            let size = 4 + body.len();
+            let mut blob = Vec::with_capacity(size);
+            blob.extend(u32_bytes(size as u32));
+            blob.extend(body);
             blob
         };
         for (i, record) in profile.records.iter().enumerate() {
@@ -189,7 +229,7 @@ impl Layout {
                 };
                 out.extend(pointer(ptr)); // BitmapPtr
             }
-            out.extend(pointer(0)); // FunctionPointer
+            out.extend(pointer(address(&record.name))); // FunctionPointer
             out.extend(pointer(0)); // Values
             out.extend(u32_bytes(
                 record
@@ -207,7 +247,13 @@ impl Layout {
                     x.to_le_bytes()
                 }
             };
-            out.extend(u16_bytes(0)); // Indirect call sites
+            out.extend(u16_bytes(
+                record
+                    .indirect_callsites
+                    .len()
+                    .try_into()
+                    .expect("bounded value sites"),
+            ));
             out.extend(u16_bytes(
                 record
                     .mem_op_sizes
@@ -241,7 +287,7 @@ impl Layout {
         out.extend(names);
         out.resize(out.len().next_multiple_of(8), 0);
         for record in &profile.records {
-            out.extend(value_blob(&record.mem_op_sizes));
+            out.extend(value_blob(record));
         }
         out.resize(out.len().next_multiple_of(8), 0);
         Ok(out)

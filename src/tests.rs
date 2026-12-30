@@ -1,5 +1,5 @@
 use super::*;
-use crate::profile::{Record, ValueEntry};
+use crate::profile::{IndirectEntry, Record, ValueEntry};
 use hegel::{TestCase, generators as gs};
 
 /// Every exported name, structural hash and ordered counter vector must be
@@ -135,6 +135,7 @@ fn llvm_reads_raw_layouts() -> Result<()> {
                                     counts: vec![0, 1 << 56],
                                     bitmap_bytes: Vec::new(),
                                     mem_op_sizes: Vec::new(),
+                                    indirect_callsites: Vec::new(),
                                 },
                                 Record {
                                     name: "b".into(),
@@ -142,6 +143,7 @@ fn llvm_reads_raw_layouts() -> Result<()> {
                                     counts: vec![7],
                                     bitmap_bytes: Vec::new(),
                                     mem_op_sizes: Vec::new(),
+                                    indirect_callsites: Vec::new(),
                                 },
                             ],
                         };
@@ -191,6 +193,7 @@ fn llvm_reads_raw_bitmaps() -> Result<()> {
                     counts: vec![0, 1 << 56],
                     bitmap_bytes: vec![0x29, 0x04],
                     mem_op_sizes: Vec::new(),
+                    indirect_callsites: Vec::new(),
                 },
                 Record {
                     name: "b".into(),
@@ -198,6 +201,7 @@ fn llvm_reads_raw_bitmaps() -> Result<()> {
                     counts: vec![7],
                     bitmap_bytes: vec![0x80],
                     mem_op_sizes: Vec::new(),
+                    indirect_callsites: Vec::new(),
                 },
                 Record {
                     name: "c".into(),
@@ -205,6 +209,7 @@ fn llvm_reads_raw_bitmaps() -> Result<()> {
                     counts: vec![8, 9],
                     bitmap_bytes: Vec::new(),
                     mem_op_sizes: Vec::new(),
+                    indirect_callsites: Vec::new(),
                 },
             ],
         };
@@ -260,6 +265,17 @@ fn llvm_reads_raw_value_sites() -> Result<()> {
                             count: 4,
                         }],
                     ],
+                    indirect_callsites: vec![vec![
+                        IndirectEntry {
+                            // LLVM 11-17 cannot resolve big-endian raw targets.
+                            name: (*major >= 18).then(|| "b".into()),
+                            count: 2,
+                        },
+                        IndirectEntry {
+                            name: None,
+                            count: 1,
+                        },
+                    ]],
                 },
                 Record {
                     name: "b".into(),
@@ -267,6 +283,7 @@ fn llvm_reads_raw_value_sites() -> Result<()> {
                     counts: vec![5],
                     bitmap_bytes: Vec::new(),
                     mem_op_sizes: Vec::new(),
+                    indirect_callsites: Vec::new(),
                 },
             ],
         };
@@ -302,6 +319,7 @@ fn long_counter_vector() -> Result<()> {
             counts: (0..200_000).collect(),
             bitmap_bytes: Vec::new(),
             mem_op_sizes: Vec::new(),
+            indirect_callsites: Vec::new(),
         }],
     };
     let layout = Layout {

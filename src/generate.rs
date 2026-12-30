@@ -1,5 +1,7 @@
 use crate::{
-    profile::{Level, Profile, Record, ValueEntry, canonicalize_site},
+    profile::{
+        IndirectEntry, Level, Profile, Record, ValueEntry, canonicalize_indirect, canonicalize_site,
+    },
     raw::Layout,
 };
 use clap::ValueEnum;
@@ -31,7 +33,48 @@ fn draw_value_sites(tc: &TestCase) -> Vec<Vec<ValueEntry>> {
                     count: tc.draw(gs::integers::<u64>().max_value(1 << 16)),
                 })
                 .collect::<Vec<_>>();
+            // A site is a histogram: one entry per observed value.
+            site.sort_unstable_by_key(|entry| entry.value);
+            site.dedup_by_key(|entry| entry.value);
             canonicalize_site(&mut site);
+            site
+        })
+        .collect()
+}
+
+/// Indirect-call sites reference other generated functions, or an unknown
+/// external callee with no instrumentation record.
+fn draw_indirect_calls(
+    tc: &TestCase,
+    names: &[String],
+    allow_internal: bool,
+) -> Vec<Vec<IndirectEntry>> {
+    let sites = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+    (0..sites)
+        .map(|_| {
+            let entries = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+            let mut site = (0..entries)
+                .map(|_| {
+                    let name = if allow_internal && tc.draw(gs::booleans()) {
+                        let target = tc.draw(
+                            gs::integers::<usize>()
+                                .min_value(0)
+                                .max_value(names.len() - 1),
+                        );
+                        Some(names[target].clone())
+                    } else {
+                        None
+                    };
+                    IndirectEntry {
+                        name,
+                        count: tc.draw(gs::integers::<u64>().max_value(1 << 16)),
+                    }
+                })
+                .collect::<Vec<_>>();
+            // One entry per callee; the value profiles are histograms.
+            site.sort_unstable_by_key(|entry| entry.name.clone());
+            site.dedup_by_key(|entry| entry.name.clone());
+            canonicalize_indirect(&mut site);
             site
         })
         .collect()
@@ -63,6 +106,7 @@ pub fn draw(
 ) -> (Profile, Layout) {
     let level = level
         .unwrap_or_else(|| tc.draw(gs::sampled_from(&[Level::FrontEnd, Level::Ir, Level::CsIr])));
+    let big_endian = tc.draw(gs::booleans());
     // LLVM only understands the entry-first variant bit from LLVM 12 on.
     let entry_first = ENABLE_ENTRY_FIRST && major >= 12 && tc.draw(gs::booleans());
     // RawInstrProfReader::MaxCounterValue in LLVM 18+ rejects larger counts.
@@ -106,6 +150,7 @@ pub fn draw(
             counts: tc.draw(counts()),
             bitmap_bytes: draw_bitmap(tc, major),
             mem_op_sizes: value_sites(),
+            indirect_callsites: Vec::new(),
         });
         if scenario == Scenario::SharedName && i == 0 {
             records.push(Record {
@@ -114,7 +159,17 @@ pub fn draw(
                 counts: tc.draw(counts()),
                 bitmap_bytes: draw_bitmap(tc, major),
                 mem_op_sizes: value_sites(),
+                indirect_callsites: Vec::new(),
             });
+        }
+    }
+    if scenario == Scenario::ValueSites {
+        // LLVM 11-17 cannot resolve indirect targets in big-endian raw
+        // profiles, so only external callees are drawn there.
+        let allow_internal = major >= 18 || !big_endian;
+        let names: Vec<String> = records.iter().map(|record| record.name.clone()).collect();
+        for record in &mut records {
+            record.indirect_callsites = draw_indirect_calls(tc, &names, allow_internal);
         }
     }
     let order: Vec<_> = (0..records.len()).collect();
@@ -128,7 +183,7 @@ pub fn draw(
     };
     let layout = Layout {
         is_32_bit: scenario == Scenario::Raw32,
-        big_endian: tc.draw(gs::booleans()),
+        big_endian,
         compress: tc.draw(gs::booleans()),
         counter_order: if scenario == Scenario::CounterOrder {
             reordered()
@@ -237,10 +292,14 @@ pub fn draw_merge(
                                         count: tc.draw(gs::integers::<u64>().max_value(1 << 16)),
                                     })
                                     .collect::<Vec<_>>();
+                                // A site is a histogram: one entry per observed value.
+                                site.sort_unstable_by_key(|entry| entry.value);
+                                site.dedup_by_key(|entry| entry.value);
                                 canonicalize_site(&mut site);
                                 site
                             })
                             .collect(),
+                        indirect_callsites: Vec::new(),
                     },
                 )
                 .collect(),
