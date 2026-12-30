@@ -6,7 +6,7 @@ mod raw;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use covmap::CoverageModel;
+use covmap::{CoverageModel, RegionKind};
 use generate::Scenario;
 use hegel::{Hegel, Phase, Settings};
 use llvm::{Llvm, SUPPORTED};
@@ -222,27 +222,56 @@ fn check_coverage(llvm: &Llvm, dir: &Path, profile: &Profile, model: &CoverageMo
                 column_start: region.column_start as usize,
                 column_end: region.column_end as usize,
             };
-            let expected = usize::try_from(record.counts[region.counter])?;
-            let actual = file.hits.get(&location).copied().unwrap_or_default();
-            ensure!(
-                actual == expected,
-                "{} region {location:?}: expected {expected}, got {actual}",
-                record.name
-            );
-            let key = (
-                record.name.clone(),
-                region.line_start,
-                region.column_start,
-                region.line_end,
-                region.column_end,
-            );
-            if let Some(counts) = &llvm_counts {
-                let observed = counts.get(&key).copied();
-                ensure!(
-                    observed == Some(expected as u64),
-                    "llvm-cov {} region {location:?}: expected {expected}, got {observed:?}",
-                    record.name
+            let expected = function.evaluate(region.count, &record.counts);
+            match region.kind {
+                RegionKind::Code => {
+                    let actual = file.hits.get(&location).copied().unwrap_or_default();
+                    ensure!(
+                        actual == expected as usize,
+                        "{} region {location:?}: expected {expected}, got {actual}",
+                        record.name
+                    );
+                }
+                RegionKind::Branch => {
+                    let branch = file
+                        .branches
+                        .iter()
+                        .find(|branch| branch.loc == location)
+                        .with_context(|| {
+                            format!("no branch for {} at {location:?}", record.name)
+                        })?;
+                    ensure!(
+                        branch.true_count == Some(expected),
+                        "{} branch true {location:?}: expected {expected}, got {:?}",
+                        record.name,
+                        branch.true_count
+                    );
+                    let false_expected = function.evaluate(region.false_count, &record.counts);
+                    ensure!(
+                        branch.false_count == Some(false_expected),
+                        "{} branch false {location:?}: expected {false_expected}, got {:?}",
+                        record.name,
+                        branch.false_count
+                    );
+                }
+            }
+            // The llvm-cov oracle only compares code regions for now.
+            if matches!(region.kind, RegionKind::Code) {
+                let key = (
+                    record.name.clone(),
+                    region.line_start,
+                    region.column_start,
+                    region.line_end,
+                    region.column_end,
                 );
+                if let Some(counts) = &llvm_counts {
+                    let observed = counts.get(&key).copied();
+                    ensure!(
+                        observed == Some(expected),
+                        "llvm-cov {} region {location:?}: expected {expected}, got {observed:?}",
+                        record.name
+                    );
+                }
             }
         }
     }

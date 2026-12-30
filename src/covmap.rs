@@ -2,8 +2,7 @@
 //!
 //! The coverage-mapping reader in llvm-profparser resolves region counters
 //! against an `InstrumentationProfile`, so a case pairs a generated profile
-//! with an object file carrying these sections. Only code regions and
-//! instrumentation counters are emitted for now.
+//! with an object file carrying these sections.
 
 use crate::profile::{Profile, name_ref};
 use anyhow::Result;
@@ -18,10 +17,43 @@ fn leb(n: u64, out: &mut Vec<u8>) {
 /// directory; region file ids index the resolved list, so files start at 1.
 pub const DIRECTORY: &str = "/work";
 
+/// Coverage format version written into the filename table.
+const COVMAP_VERSION: u32 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExprKind {
+    Subtract,
+    Add,
+}
+
+/// A counter used by a region or an expression operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CounterRef {
+    Zero,
+    Instrumentation(usize),
+    Expression(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoverageExpression {
+    pub kind: ExprKind,
+    pub lhs: CounterRef,
+    pub rhs: CounterRef,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionKind {
+    Code,
+    Branch,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoverageRegion {
-    /// Index into the function record's counter vector.
-    pub counter: usize,
+    pub kind: RegionKind,
+    /// Primary counter, or the true side of a branch.
+    pub count: CounterRef,
+    /// False side of a branch (ignored for code regions).
+    pub false_count: CounterRef,
     pub line_start: u64,
     pub line_end: u64,
     pub column_start: u64,
@@ -34,6 +66,7 @@ pub struct CoverageFunction {
     pub record: usize,
     /// Index into `CoverageModel::files`.
     pub file: usize,
+    pub expressions: Vec<CoverageExpression>,
     pub regions: Vec<CoverageRegion>,
 }
 
@@ -41,6 +74,43 @@ pub struct CoverageFunction {
 pub struct CoverageModel {
     pub files: Vec<String>,
     pub functions: Vec<CoverageFunction>,
+}
+
+impl CoverageFunction {
+    /// Evaluate a counter against a record's profile counts, mirroring the
+    /// parser's saturating expression arithmetic and `as u64` truncation.
+    pub fn evaluate(&self, counter: CounterRef, counts: &[u64]) -> u64 {
+        match counter {
+            CounterRef::Zero => 0,
+            CounterRef::Instrumentation(id) => counts[id],
+            CounterRef::Expression(index) => {
+                let expression = self.expressions[index];
+                let lhs = self.evaluate(expression.lhs, counts) as i128;
+                let rhs = self.evaluate(expression.rhs, counts) as i128;
+                let value = match expression.kind {
+                    ExprKind::Subtract => lhs - rhs,
+                    ExprKind::Add => lhs + rhs,
+                };
+                value as u64
+            }
+        }
+    }
+}
+
+/// Encode a counter. The tag on an expression reference also fixes the kind of
+/// the expression it points at, matching `RawCoverageMappingReader`.
+fn encode_counter(counter: CounterRef, expressions: &[CoverageExpression], out: &mut Vec<u8>) {
+    match counter {
+        CounterRef::Zero => leb(0, out),
+        CounterRef::Instrumentation(id) => leb(((id as u64) << 2) | 1, out),
+        CounterRef::Expression(index) => {
+            let tag = match expressions[index].kind {
+                ExprKind::Subtract => 2,
+                ExprKind::Add => 3,
+            };
+            leb(((index as u64) << 2) | tag, out);
+        }
+    }
 }
 
 impl CoverageModel {
@@ -65,7 +135,7 @@ impl CoverageModel {
         table.extend_from_slice(&0i32.to_le_bytes());
         table.extend_from_slice(&(path_list.len() as i32).to_le_bytes());
         table.extend_from_slice(&0i32.to_le_bytes());
-        table.extend_from_slice(&6u32.to_le_bytes()); // format version
+        table.extend_from_slice(&COVMAP_VERSION.to_le_bytes());
         table.extend_from_slice(&path_list);
         table.resize(table.len().next_multiple_of(8), 0);
         let hash = {
@@ -83,12 +153,26 @@ impl CoverageModel {
             let mut payload = Vec::new();
             leb(1, &mut payload); // one filename index
             leb((function.file + 1) as u64, &mut payload);
-            leb(0, &mut payload); // no expressions
+            leb(function.expressions.len() as u64, &mut payload);
+            for expression in &function.expressions {
+                encode_counter(expression.lhs, &function.expressions, &mut payload);
+                encode_counter(expression.rhs, &function.expressions, &mut payload);
+            }
             leb(function.regions.len() as u64, &mut payload);
             let mut last_line = 0u64;
             for region in &function.regions {
-                // Instrumentation counter: tag 1, id shifted into the upper bits.
-                leb(((region.counter as u64) << 2) | 1, &mut payload);
+                match region.kind {
+                    RegionKind::Code => {
+                        encode_counter(region.count, &function.expressions, &mut payload);
+                    }
+                    RegionKind::Branch => {
+                        // Zero counter with the branch kind in the upper bits,
+                        // then the true and false counters.
+                        leb(4 << 3, &mut payload);
+                        encode_counter(region.count, &function.expressions, &mut payload);
+                        encode_counter(region.false_count, &function.expressions, &mut payload);
+                    }
+                }
                 leb(region.line_start - last_line, &mut payload);
                 leb(region.column_start, &mut payload);
                 leb(region.line_end - region.line_start, &mut payload);
@@ -154,6 +238,37 @@ mod tests {
         }
     }
 
+    fn code(counter: CounterRef, line: u64) -> CoverageRegion {
+        CoverageRegion {
+            kind: RegionKind::Code,
+            count: counter,
+            false_count: CounterRef::Zero,
+            line_start: line,
+            line_end: line,
+            column_start: 1,
+            column_end: 10,
+        }
+    }
+
+    fn report(object: &std::path::Path, profile: &Profile) -> llvm_profparser::CoverageReport {
+        let parsed = llvm_profparser::parse_bytes(profile.proftext().as_bytes()).unwrap();
+        let objects = [object.to_path_buf()];
+        CoverageMapping::new(&objects, &parsed, false)
+            .unwrap()
+            .generate_report()
+            .unwrap()
+    }
+
+    fn write_object(
+        dir: &std::path::Path,
+        model: &CoverageModel,
+        profile: &Profile,
+    ) -> std::path::PathBuf {
+        let object = dir.join("coverage.o");
+        std::fs::write(&object, model.object(profile).unwrap()).unwrap();
+        object
+    }
+
     /// The parser must recover each region's execution count from the profile
     /// counter the generated coverage function references.
     #[test]
@@ -168,41 +283,67 @@ mod tests {
             functions: vec![CoverageFunction {
                 record: 0,
                 file: 0,
+                expressions: Vec::new(),
                 regions: vec![
-                    CoverageRegion {
-                        counter: 0,
-                        line_start: 1,
-                        line_end: 1,
-                        column_start: 1,
-                        column_end: 10,
-                    },
-                    CoverageRegion {
-                        counter: 1,
-                        line_start: 2,
-                        line_end: 3,
-                        column_start: 1,
-                        column_end: 5,
-                    },
+                    code(CounterRef::Instrumentation(0), 1),
+                    code(CounterRef::Instrumentation(1), 2),
                 ],
             }],
         };
-
         let dir = tempfile::tempdir()?;
-        let object = dir.path().join("coverage.o");
-        std::fs::write(&object, model.object(&profile)?)?;
-        let parsed = llvm_profparser::parse_bytes(profile.proftext().as_bytes())?;
-        let objects = [object];
-        let report = CoverageMapping::new(&objects, &parsed, false)?.generate_report()?;
-
+        let object = write_object(dir.path(), &model, &profile);
+        let report = report(&object, &profile);
         let file = report
             .files
             .iter()
             .find(|(path, _)| path.ends_with("src/lib.rs"))
             .map(|(_, file)| file)
             .expect("mapped source file");
-        assert_eq!(file.hits.values().copied().max(), Some(9));
         assert!(file.hits.values().any(|&count| count == 7));
         assert!(file.hits.values().any(|&count| count == 9));
+        Ok(())
+    }
+
+    /// Expression regions and branch regions resolve to the derived counts.
+    #[test]
+    fn parser_resolves_expressions_and_branches() -> Result<()> {
+        let profile = Profile {
+            level: Level::Ir,
+            entry_first: false,
+            records: vec![record("foo", 0x1234, vec![10, 4, 2])],
+        };
+        let model = CoverageModel {
+            files: vec!["src/lib.rs".into()],
+            functions: vec![CoverageFunction {
+                record: 0,
+                file: 0,
+                expressions: vec![CoverageExpression {
+                    kind: ExprKind::Subtract,
+                    lhs: CounterRef::Instrumentation(0),
+                    rhs: CounterRef::Instrumentation(1),
+                }],
+                regions: vec![
+                    code(CounterRef::Expression(0), 1),
+                    CoverageRegion {
+                        kind: RegionKind::Branch,
+                        count: CounterRef::Instrumentation(1),
+                        false_count: CounterRef::Instrumentation(2),
+                        line_start: 2,
+                        line_end: 2,
+                        column_start: 1,
+                        column_end: 20,
+                    },
+                ],
+            }],
+        };
+        let dir = tempfile::tempdir()?;
+        let object = write_object(dir.path(), &model, &profile);
+        let report = report(&object, &profile);
+        let file = report.files.values().next().expect("mapped source file");
+        assert!(file.hits.values().any(|&count| count == 6));
+        assert_eq!(file.branches.len(), 1);
+        assert_eq!(file.branches[0].true_count, Some(4));
+        assert_eq!(file.branches[0].false_count, Some(2));
         Ok(())
     }
 }

@@ -1,5 +1,8 @@
 use crate::{
-    covmap::{CoverageFunction, CoverageModel, CoverageRegion},
+    covmap::{
+        CounterRef, CoverageExpression, CoverageFunction, CoverageModel, CoverageRegion, ExprKind,
+        RegionKind,
+    },
     profile::{
         IndirectEntry, Level, Profile, Record, ValueEntry, canonicalize_indirect, canonicalize_site,
     },
@@ -203,6 +206,28 @@ pub fn draw_coverage(tc: &TestCase) -> (Profile, CoverageModel) {
         let counts = (0..counter_len)
             .map(|_| tc.draw(gs::integers::<u64>().max_value(1 << 20)))
             .collect::<Vec<_>>();
+        // An expression over two counters. Subtraction keeps the larger side
+        // on the left so the expected value stays non-negative.
+        let mut expressions = Vec::new();
+        if counter_len >= 2 && tc.draw(gs::booleans()) {
+            let a = tc.draw(gs::integers::<usize>().max_value(counter_len - 1));
+            let b = tc.draw(gs::integers::<usize>().max_value(counter_len - 1));
+            let (lhs, rhs) = if counts[a] >= counts[b] {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let kind = if tc.draw(gs::booleans()) {
+                ExprKind::Subtract
+            } else {
+                ExprKind::Add
+            };
+            expressions.push(CoverageExpression {
+                kind,
+                lhs: CounterRef::Instrumentation(lhs),
+                rhs: CounterRef::Instrumentation(rhs),
+            });
+        }
         records.push(Record {
             name,
             hash,
@@ -216,10 +241,36 @@ pub fn draw_coverage(tc: &TestCase) -> (Profile, CoverageModel) {
         let mut regions = Vec::new();
         let mut line = (i as u64) * 1000 + 1;
         for _ in 0..region_count {
-            let counter = tc.draw(gs::integers::<usize>().max_value(counter_len - 1));
             let span = u64::try_from(tc.draw(gs::integers::<usize>().max_value(2))).expect("small");
+            let kind = if tc.draw(gs::booleans()) {
+                RegionKind::Code
+            } else {
+                RegionKind::Branch
+            };
+            let (count, false_count) = match kind {
+                RegionKind::Code => {
+                    let counter = if !expressions.is_empty() && tc.draw(gs::booleans()) {
+                        CounterRef::Expression(0)
+                    } else {
+                        CounterRef::Instrumentation(
+                            tc.draw(gs::integers::<usize>().max_value(counter_len - 1)),
+                        )
+                    };
+                    (counter, CounterRef::Zero)
+                }
+                RegionKind::Branch => (
+                    CounterRef::Instrumentation(
+                        tc.draw(gs::integers::<usize>().max_value(counter_len - 1)),
+                    ),
+                    CounterRef::Instrumentation(
+                        tc.draw(gs::integers::<usize>().max_value(counter_len - 1)),
+                    ),
+                ),
+            };
             regions.push(CoverageRegion {
-                counter,
+                kind,
+                count,
+                false_count,
                 line_start: line,
                 line_end: line + span,
                 column_start: 1,
@@ -230,6 +281,7 @@ pub fn draw_coverage(tc: &TestCase) -> (Profile, CoverageModel) {
         functions.push(CoverageFunction {
             record: i,
             file,
+            expressions,
             regions,
         });
     }
