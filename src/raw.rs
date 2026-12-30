@@ -23,6 +23,9 @@ pub struct Layout {
     pub counter_order: Vec<usize>,
     pub name_order: Vec<usize>,
     pub name_blocks: NameBlocks,
+    /// Build IDs written to the raw binary-ID section (v7 and later). Each id
+    /// is stored as a length-prefixed, 8-byte-aligned record.
+    pub binary_ids: Vec<Vec<u8>>,
 }
 
 fn version(major: u8) -> u64 {
@@ -107,6 +110,16 @@ impl Layout {
         let n = profile.records.len();
         let delta = n * record_size;
         let names = self.names(profile)?;
+        assert!(
+            v >= 7 || self.binary_ids.is_empty(),
+            "raw v{v} has no binary id section"
+        );
+        let mut binary_ids = Vec::new();
+        for id in &self.binary_ids {
+            binary_ids.extend(word(id.len() as u64));
+            binary_ids.extend_from_slice(id);
+            binary_ids.resize(binary_ids.len().next_multiple_of(8), 0);
+        }
         let mut counters = Vec::new();
         let mut offsets = vec![0; n];
         for &i in &self.counter_order {
@@ -132,7 +145,7 @@ impl Layout {
 
         let mut header = vec![magic, v | flags];
         if v >= 7 {
-            header.push(0); // BinaryIdsSize
+            header.push(binary_ids.len() as u64); // BinaryIdsSize
         }
         header.extend([n as u64, 0, (counters.len() / 8) as u64, 0]);
         if v >= 9 {
@@ -152,6 +165,7 @@ impl Layout {
         header.push(if v >= 10 { 2 } else { 1 }); // ValueKindLast
 
         let mut out: Vec<_> = header.into_iter().flat_map(word).collect();
+        out.extend(&binary_ids);
         let u32_bytes = |x: u32| {
             if self.big_endian {
                 u32::to_be_bytes(x)

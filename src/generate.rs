@@ -63,6 +63,17 @@ fn draw_name_blocks(tc: &TestCase) -> NameBlocks {
     }
 }
 
+/// Raw binary IDs (build IDs) exist from raw v7 (LLVM 13).
+fn draw_binary_ids(tc: &TestCase, major: u8) -> Vec<Vec<u8>> {
+    if major < 13 || !tc.draw(gs::booleans()) {
+        return Vec::new();
+    }
+    let count = tc.draw(gs::integers::<usize>().max_value(2));
+    (0..count)
+        .map(|_| tc.draw(gs::vecs(gs::integers::<u8>()).min_size(1).max_size(32)))
+        .collect()
+}
+
 /// Memory-operation value sites: each site holds zero or more observed sizes.
 fn draw_value_sites(tc: &TestCase) -> Vec<Vec<ValueEntry>> {
     let sites = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
@@ -235,6 +246,7 @@ pub fn draw(
             order
         },
         name_blocks: draw_name_blocks(tc),
+        binary_ids: draw_binary_ids(tc, major),
     };
     (
         Profile {
@@ -316,6 +328,7 @@ pub fn draw_merge(
                     order.clone()
                 },
                 name_blocks: draw_name_blocks(tc),
+                binary_ids: draw_binary_ids(tc, major),
             }
         })
         .collect::<Vec<_>>();
