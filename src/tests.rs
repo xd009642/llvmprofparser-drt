@@ -164,6 +164,7 @@ fn llvm_reads_raw_layouts() -> Result<()> {
                             name_blocks: NameBlocks::Joined,
                             binary_ids: Vec::new(),
                             vtables: 0,
+                            uniform_counters: false,
                         };
                         fs::write(&path, layout.profraw(*major, &model)?)?;
                         let observed = llvm.read(&path, &dir.path().join("export"))?;
@@ -235,6 +236,7 @@ fn llvm_reads_raw_bitmaps() -> Result<()> {
                     name_blocks: NameBlocks::Joined,
                     binary_ids: Vec::new(),
                     vtables: 0,
+                    uniform_counters: false,
                 };
                 fs::write(&path, layout.profraw(*major, &model)?)?;
                 let observed = llvm.read(&path, &dir.path().join("bitmap-export"))?;
@@ -312,6 +314,7 @@ fn llvm_reads_raw_value_sites() -> Result<()> {
                     name_blocks: NameBlocks::Joined,
                     binary_ids: Vec::new(),
                     vtables: 0,
+                    uniform_counters: false,
                 };
                 fs::write(&path, layout.profraw(*major, &model)?)?;
                 let observed = llvm.read(&path, &dir.path().join("value-export"))?;
@@ -348,6 +351,7 @@ fn long_counter_vector() -> Result<()> {
         name_blocks: NameBlocks::Joined,
         binary_ids: Vec::new(),
         vtables: 0,
+        uniform_counters: false,
     };
     let raw = layout.profraw(23, &model)?;
     let parsed = llvm_profparser::parse_bytes(&raw)?;

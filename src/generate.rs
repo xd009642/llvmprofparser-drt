@@ -63,6 +63,11 @@ fn draw_name_blocks(tc: &TestCase) -> NameBlocks {
     }
 }
 
+/// GPU uniform counters exist from raw v11 (LLVM 23).
+fn draw_uniform_counters(tc: &TestCase, major: u8) -> bool {
+    major >= 23 && tc.draw(gs::booleans())
+}
+
 /// Raw vtable records exist from raw v10 (LLVM 19).
 fn draw_vtables(tc: &TestCase, major: u8) -> usize {
     if major < 19 || !tc.draw(gs::booleans()) {
@@ -256,6 +261,7 @@ pub fn draw(
         name_blocks: draw_name_blocks(tc),
         binary_ids: draw_binary_ids(tc, major),
         vtables: draw_vtables(tc, major),
+        uniform_counters: draw_uniform_counters(tc, major),
     };
     (
         Profile {
@@ -339,6 +345,7 @@ pub fn draw_merge(
                 name_blocks: draw_name_blocks(tc),
                 binary_ids: draw_binary_ids(tc, major),
                 vtables: draw_vtables(tc, major),
+                uniform_counters: draw_uniform_counters(tc, major),
             }
         })
         .collect::<Vec<_>>();

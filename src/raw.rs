@@ -28,6 +28,8 @@ pub struct Layout {
     pub binary_ids: Vec<Vec<u8>>,
     /// Number of vtable records (v10 and later). No vtable names are written.
     pub vtables: usize,
+    /// Write one GPU uniform counter per regular counter (v11).
+    pub uniform_counters: bool,
 }
 
 fn version(major: u8) -> u64 {
@@ -148,6 +150,18 @@ impl Layout {
         // Bitmap pointers are relative to the bitmap section, which follows
         // the counter section.
         let bitmap_delta = delta + counters.len();
+        // GPU uniform counters (v11) are one per regular counter, laid out in
+        // record order after the bitmap section.
+        let mut uniform = Vec::new();
+        let mut uniform_offsets = vec![0; n];
+        if v >= 11 && self.uniform_counters {
+            for (i, record) in profile.records.iter().enumerate() {
+                uniform_offsets[i] = uniform.len();
+                uniform.extend(record.counts.iter().copied().flat_map(word));
+            }
+        }
+        let num_uniform = uniform.len() / 8;
+        let uniform_delta = delta + counters.len() + bitmaps.len() + bitmap_padding;
 
         let mut header = vec![magic, v | flags];
         if v >= 7 {
@@ -158,7 +172,7 @@ impl Layout {
             header.extend([bitmaps.len() as u64, bitmap_padding as u64]);
         }
         if v >= 11 {
-            header.extend([0; 3]); // uniform counters
+            header.extend([num_uniform as u64, 0, uniform_delta as u64]); // uniform counters
         }
         header.extend([names.len() as u64, delta as u64]);
         if v >= 9 {
@@ -263,7 +277,12 @@ impl Layout {
             let base = if v >= 8 { (i * record_size) as u64 } else { 0 };
             out.extend(pointer(delta as u64 + offsets[i] as u64 - base));
             if v >= 11 {
-                out.extend(pointer(0)); // UniformCounterPtr
+                let ptr = if num_uniform == 0 {
+                    0
+                } else {
+                    uniform_delta as u64 + uniform_offsets[i] as u64 - base
+                };
+                out.extend(pointer(ptr)); // UniformCounterPtr
             }
             if v >= 9 {
                 // Functions without MC/DC have no usable bitmap pointer.
@@ -328,6 +347,9 @@ impl Layout {
         if v >= 9 {
             out.extend(&bitmaps);
             out.resize(out.len() + bitmap_padding, 0);
+        }
+        if v >= 11 {
+            out.extend(&uniform);
         }
         out.extend(names);
         out.resize(out.len().next_multiple_of(8), 0);
