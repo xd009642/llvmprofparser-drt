@@ -12,13 +12,45 @@ use hegel::{TestCase, generators as gs};
 /// see "Open findings" in USAGE.md.
 const ENABLE_ENTRY_FIRST: bool = false;
 
+/// Lengths at the word-packing and alignment boundaries of the raw and indexed
+/// bitmap sections. LLVM's text reader rejects 256 or more bytes per function.
+const BITMAP_LENGTHS: [usize; 19] = [
+    1, 2, 3, 7, 8, 9, 16, 31, 32, 33, 63, 64, 65, 127, 128, 129, 200, 254, 255,
+];
+
 /// MC/DC bitmaps landed in LLVM 18 (raw v9, indexed v11). Earlier majors cannot
-/// represent them, so the field stays empty there.
-fn draw_bitmap(tc: &TestCase, major: u8) -> Vec<u8> {
+/// represent them, so the length stays zero there.
+fn draw_bitmap_len(tc: &TestCase, major: u8) -> usize {
     if major < 18 || !tc.draw(gs::booleans()) {
-        return Vec::new();
+        return 0;
     }
-    tc.draw(gs::vecs(gs::integers::<u8>()).min_size(1).max_size(4))
+    tc.draw(gs::sampled_from(&BITMAP_LENGTHS))
+}
+
+fn draw_bitmap(tc: &TestCase, major: u8) -> Vec<u8> {
+    let len = draw_bitmap_len(tc, major);
+    if len == 0 {
+        Vec::new()
+    } else {
+        tc.draw(gs::vecs(gs::integers::<u8>()).min_size(len).max_size(len))
+    }
+}
+
+/// Counter counts around the raw counter-section and value-block alignment sizes.
+const COUNTER_LENGTHS: [usize; 11] = [1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32];
+
+/// Suffix lengths around the ULEB128 and zlib boundaries of the raw names block.
+const NAME_LENGTHS: [usize; 15] = [0, 1, 2, 7, 8, 9, 31, 63, 64, 100, 120, 126, 127, 128, 200];
+
+/// A non-numeric suffix keeps the text reader from mistaking the function name
+/// for the optional value-profile section.
+fn draw_name_suffix(tc: &TestCase) -> String {
+    let size = tc.draw(gs::sampled_from(&NAME_LENGTHS));
+    tc.draw(
+        gs::text()
+            .alphabet("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.$:-/")
+            .max_size(size),
+    )
 }
 
 /// Memory-operation value sites: each site holds zero or more observed sizes.
@@ -128,11 +160,7 @@ pub fn draw(
     for i in 0..n {
         // A nonnumeric prefix avoids the optional value-profile grammar and
         // gives unrelated records distinct names even during shrinking.
-        let suffix = tc.draw(
-            gs::text()
-                .alphabet("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.$:-/")
-                .max_size(48),
-        );
+        let suffix = draw_name_suffix(tc);
         let name = format!("f{i}_{suffix}");
         // NamedInstrProfRecord reserves the top four bits for flags.
         let mut hash = tc.draw(gs::integers::<u64>().max_value((1 << 60) - 1));
@@ -140,9 +168,10 @@ pub fn draw(
             hash |= 1 << 60;
         }
         let counts = || {
+            let len = tc.draw(gs::sampled_from(&COUNTER_LENGTHS));
             gs::vecs(gs::integers::<u64>().max_value(max_count))
-                .min_size(1)
-                .max_size(16)
+                .min_size(len)
+                .max_size(len)
         };
         records.push(Record {
             name: name.clone(),
@@ -230,23 +259,15 @@ pub fn draw_merge(
     let n = tc.draw(gs::integers::<usize>().min_value(minimum).max_value(6));
     let mut shapes = Vec::new();
     for i in 0..n {
-        let suffix = tc.draw(
-            gs::text()
-                .alphabet("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.$:-/")
-                .max_size(48),
-        );
+        let suffix = draw_name_suffix(tc);
         let name = format!("f{i}_{suffix}");
         let mut hash = tc.draw(gs::integers::<u64>().max_value((1 << 60) - 1));
         if level == Level::CsIr && tc.draw(gs::booleans()) {
             hash |= 1 << 60;
         }
-        let counter_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(8));
+        let counter_len = tc.draw(gs::sampled_from(&COUNTER_LENGTHS));
         // Bitmap lengths must match across inputs for merge; content varies.
-        let bitmap_len = if major >= 18 && tc.draw(gs::booleans()) {
-            tc.draw(gs::integers::<usize>().min_value(1).max_value(4))
-        } else {
-            0
-        };
+        let bitmap_len = draw_bitmap_len(tc, major);
         // Value site counts must line up across inputs; entries merge per site.
         let value_sites = if scenario == Scenario::ValueSites {
             tc.draw(gs::integers::<usize>().min_value(0).max_value(2))
@@ -258,14 +279,82 @@ pub fn draw_merge(
             shapes.push((name, hash ^ 1, counter_len, bitmap_len, value_sites));
         }
     }
+    let order: Vec<_> = (0..shapes.len()).collect();
+    let layouts = (0..inputs)
+        .map(|_| {
+            // Shrink towards a real reorder, including for two functions.
+            let reordered = || {
+                let mut shuffled = tc.draw(gs::permutations(&order));
+                if shuffled == order {
+                    shuffled.swap(0, 1);
+                }
+                shuffled
+            };
+            Layout {
+                is_32_bit: scenario == Scenario::Raw32,
+                big_endian: tc.draw(gs::booleans()),
+                compress: tc.draw(gs::booleans()),
+                counter_order: if scenario == Scenario::CounterOrder {
+                    reordered()
+                } else {
+                    order.clone()
+                },
+                name_order: if scenario == Scenario::NameOrder {
+                    reordered()
+                } else {
+                    order.clone()
+                },
+            }
+        })
+        .collect::<Vec<_>>();
+    // LLVM 11-17 cannot resolve internal indirect targets in big-endian raw
+    // profiles. Every input's targets must be shared, so fall back to external
+    // callees if any input is big-endian.
+    let allow_internal = major >= 18 || layouts.iter().all(|layout| !layout.big_endian);
+    // Target structure is shared across inputs; the counts vary per input.
+    let indirect_shape: Vec<Vec<Vec<Option<usize>>>> = if scenario == Scenario::ValueSites {
+        shapes
+            .iter()
+            .map(|_| {
+                let sites = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+                (0..sites)
+                    .map(|_| {
+                        let entries = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+                        let mut targets: Vec<Option<usize>> = (0..entries)
+                            .map(|_| {
+                                if allow_internal && tc.draw(gs::booleans()) {
+                                    Some(
+                                        tc.draw(
+                                            gs::integers::<usize>()
+                                                .min_value(0)
+                                                .max_value(shapes.len() - 1),
+                                        ),
+                                    )
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        // One entry per callee; the value profiles are histograms.
+                        targets.sort_unstable();
+                        targets.dedup();
+                        targets
+                    })
+                    .collect()
+            })
+            .collect()
+    } else {
+        vec![Vec::new(); shapes.len()]
+    };
     let profiles = (0..inputs)
         .map(|_| Profile {
             level,
             entry_first,
             records: shapes
                 .iter()
+                .enumerate()
                 .map(
-                    |(name, hash, counter_len, bitmap_len, value_sites)| Record {
+                    |(i, (name, hash, counter_len, bitmap_len, value_sites))| Record {
                         name: name.clone(),
                         hash: *hash,
                         counts: tc.draw(
@@ -299,38 +388,21 @@ pub fn draw_merge(
                                 site
                             })
                             .collect(),
-                        indirect_callsites: Vec::new(),
+                        indirect_callsites: indirect_shape[i]
+                            .iter()
+                            .map(|targets| {
+                                targets
+                                    .iter()
+                                    .map(|target| IndirectEntry {
+                                        name: target.map(|target| shapes[target].0.clone()),
+                                        count: tc.draw(gs::integers::<u64>().max_value(1 << 16)),
+                                    })
+                                    .collect()
+                            })
+                            .collect(),
                     },
                 )
                 .collect(),
-        })
-        .collect();
-    let order: Vec<_> = (0..shapes.len()).collect();
-    let layouts = (0..inputs)
-        .map(|_| {
-            // Shrink towards a real reorder, including for two functions.
-            let reordered = || {
-                let mut shuffled = tc.draw(gs::permutations(&order));
-                if shuffled == order {
-                    shuffled.swap(0, 1);
-                }
-                shuffled
-            };
-            Layout {
-                is_32_bit: scenario == Scenario::Raw32,
-                big_endian: tc.draw(gs::booleans()),
-                compress: tc.draw(gs::booleans()),
-                counter_order: if scenario == Scenario::CounterOrder {
-                    reordered()
-                } else {
-                    order.clone()
-                },
-                name_order: if scenario == Scenario::NameOrder {
-                    reordered()
-                } else {
-                    order.clone()
-                },
-            }
         })
         .collect();
     (profiles, layouts)
