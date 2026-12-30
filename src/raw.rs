@@ -4,6 +4,17 @@ use crate::profile::{Level, Profile, Record, name_ref};
 use flate2::{Compression, write::ZlibEncoder};
 use std::io::{self, Write};
 
+/// How the raw names section is split into string refs. LLVM and the parser
+/// both loop over concatenated refs and skip zero padding, so the generator can
+/// exercise that path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameBlocks {
+    /// One string ref holding every name joined by `\x01`.
+    Joined,
+    /// One string ref per function, each followed by `pad` zero bytes.
+    PerName { pad: usize },
+}
+
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub is_32_bit: bool,
@@ -11,6 +22,7 @@ pub struct Layout {
     pub compress: bool,
     pub counter_order: Vec<usize>,
     pub name_order: Vec<usize>,
+    pub name_blocks: NameBlocks,
 }
 
 fn version(major: u8) -> u64 {
@@ -26,24 +38,37 @@ fn version(major: u8) -> u64 {
 }
 
 impl Layout {
-    fn names(&self, profile: &Profile) -> io::Result<Vec<u8>> {
-        let names = self
-            .name_order
-            .iter()
-            .map(|&i| profile.records[i].name.as_str())
-            .collect::<Vec<_>>()
-            .join("\x01");
-        let mut out = Vec::new();
-        leb128::write::unsigned(&mut out, names.len() as u64)?;
+    /// Append one string ref and `pad` trailing zero bytes.
+    fn encode_names(&self, value: &str, out: &mut Vec<u8>, pad: usize) -> io::Result<()> {
+        leb128::write::unsigned(out, value.len() as u64)?;
         if self.compress {
             let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-            encoder.write_all(names.as_bytes())?;
+            encoder.write_all(value.as_bytes())?;
             let compressed = encoder.finish()?;
-            leb128::write::unsigned(&mut out, compressed.len() as u64)?;
+            leb128::write::unsigned(out, compressed.len() as u64)?;
             out.extend(compressed);
         } else {
             out.push(0);
-            out.extend_from_slice(names.as_bytes());
+            out.extend_from_slice(value.as_bytes());
+        }
+        out.resize(out.len() + pad, 0);
+        Ok(())
+    }
+
+    fn names(&self, profile: &Profile) -> io::Result<Vec<u8>> {
+        let ordered = self
+            .name_order
+            .iter()
+            .map(|&i| profile.records[i].name.as_str())
+            .collect::<Vec<_>>();
+        let mut out = Vec::new();
+        match self.name_blocks {
+            NameBlocks::Joined => self.encode_names(&ordered.join("\x01"), &mut out, 0)?,
+            NameBlocks::PerName { pad } => {
+                for name in ordered {
+                    self.encode_names(name, &mut out, pad)?;
+                }
+            }
         }
         Ok(out)
     }

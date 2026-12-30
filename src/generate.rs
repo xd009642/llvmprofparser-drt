@@ -2,7 +2,7 @@ use crate::{
     profile::{
         IndirectEntry, Level, Profile, Record, ValueEntry, canonicalize_indirect, canonicalize_site,
     },
-    raw::Layout,
+    raw::{Layout, NameBlocks},
 };
 use clap::ValueEnum;
 use hegel::{TestCase, generators as gs};
@@ -51,6 +51,16 @@ fn draw_name_suffix(tc: &TestCase) -> String {
             .alphabet("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.$:-/")
             .max_size(size),
     )
+}
+
+fn draw_name_blocks(tc: &TestCase) -> NameBlocks {
+    if tc.draw(gs::booleans()) {
+        NameBlocks::Joined
+    } else {
+        NameBlocks::PerName {
+            pad: tc.draw(gs::integers::<usize>().max_value(3)),
+        }
+    }
 }
 
 /// Memory-operation value sites: each site holds zero or more observed sizes.
@@ -224,6 +234,7 @@ pub fn draw(
         } else {
             order
         },
+        name_blocks: draw_name_blocks(tc),
     };
     (
         Profile {
@@ -304,6 +315,7 @@ pub fn draw_merge(
                 } else {
                     order.clone()
                 },
+                name_blocks: draw_name_blocks(tc),
             }
         })
         .collect::<Vec<_>>();
