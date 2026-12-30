@@ -1,4 +1,5 @@
 use crate::{
+    covmap::{CoverageFunction, CoverageModel, CoverageRegion},
     profile::{
         IndirectEntry, Level, Profile, Record, ValueEntry, canonicalize_indirect, canonicalize_site,
     },
@@ -179,6 +180,67 @@ pub enum Scenario {
     /// Include memory-operation value sites.
     #[value(name = "value-sites")]
     ValueSites,
+}
+
+/// Draw a profile and a coverage mapping that references its counters. Each
+/// function's regions sit on distinct line ranges so the report has one count
+/// per generated region.
+pub fn draw_coverage(tc: &TestCase) -> (Profile, CoverageModel) {
+    let level = tc.draw(gs::sampled_from(&[Level::FrontEnd, Level::Ir, Level::CsIr]));
+    let files = (0..tc.draw(gs::integers::<usize>().min_value(1).max_value(2)))
+        .map(|i| format!("src/file{i}.rs"))
+        .collect::<Vec<_>>();
+    let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+    let mut records = Vec::new();
+    let mut functions = Vec::new();
+    for i in 0..n {
+        let name = format!("f{i}_{}", draw_name_suffix(tc));
+        let mut hash = tc.draw(gs::integers::<u64>().max_value((1 << 60) - 1));
+        if level == Level::CsIr && tc.draw(gs::booleans()) {
+            hash |= 1 << 60;
+        }
+        let counter_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(6));
+        let counts = (0..counter_len)
+            .map(|_| tc.draw(gs::integers::<u64>().max_value(1 << 20)))
+            .collect::<Vec<_>>();
+        records.push(Record {
+            name,
+            hash,
+            counts,
+            bitmap_bytes: Vec::new(),
+            mem_op_sizes: Vec::new(),
+            indirect_callsites: Vec::new(),
+        });
+        let file = tc.draw(gs::integers::<usize>().max_value(files.len() - 1));
+        let region_count = tc.draw(gs::integers::<usize>().max_value(3));
+        let mut regions = Vec::new();
+        let mut line = (i as u64) * 1000 + 1;
+        for _ in 0..region_count {
+            let counter = tc.draw(gs::integers::<usize>().max_value(counter_len - 1));
+            let span = u64::try_from(tc.draw(gs::integers::<usize>().max_value(2))).expect("small");
+            regions.push(CoverageRegion {
+                counter,
+                line_start: line,
+                line_end: line + span,
+                column_start: 1,
+                column_end: tc.draw(gs::integers::<u64>().min_value(2).max_value(40)),
+            });
+            line += span + 1;
+        }
+        functions.push(CoverageFunction {
+            record: i,
+            file,
+            regions,
+        });
+    }
+    (
+        Profile {
+            level,
+            entry_first: false,
+            records,
+        },
+        CoverageModel { files, functions },
+    )
 }
 
 pub fn draw(

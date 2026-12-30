@@ -1,3 +1,4 @@
+mod covmap;
 mod generate;
 mod llvm;
 mod profile;
@@ -5,6 +6,7 @@ mod raw;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
+use covmap::CoverageModel;
 use generate::Scenario;
 use hegel::{Hegel, Phase, Settings};
 use llvm::{Llvm, SUPPORTED};
@@ -49,6 +51,9 @@ struct Args {
     /// Generate and merge this many profiles per case (default checks single files).
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=8))]
     inputs: u64,
+    /// Generate coverage-mapping objects (and their profile) instead of instrumentation files.
+    #[arg(long)]
+    coverage: bool,
     /// Keep the last case per LLVM major under a new directory.
     #[arg(long)]
     save: Option<PathBuf>,
@@ -126,6 +131,51 @@ fn check_merge(llvm: &Llvm, dir: &Path, profiles: &[Profile], layouts: &[Layout]
         .context("LLVM and llvm-profparser disagree on the merged profile")
 }
 
+/// Build a synthetic coverage-mapping object plus a profile and compare the
+/// parser's region counts with the generated model.
+fn check_coverage(dir: &Path, profile: &Profile, model: &CoverageModel) -> Result<()> {
+    let object = dir.join("coverage.o");
+    fs::write(&object, model.object(profile)?)?;
+    let text = dir.join("coverage.proftext");
+    fs::write(&text, profile.proftext())?;
+    let parsed = panic::catch_unwind(|| llvm_profparser::parse(&text))
+        .map_err(|e| anyhow::anyhow!("llvm-profparser panicked: {}", panic_message(&*e)))?
+        .context("parsing generated profile")?;
+    let objects = [object];
+    let report = llvm_profparser::CoverageMapping::new(&objects, &parsed, false)
+        .context("loading coverage mapping")?
+        .generate_report()
+        .context("generating coverage report")?;
+    for function in &model.functions {
+        // A regionless function never enters the report.
+        if function.regions.is_empty() {
+            continue;
+        }
+        let record = &profile.records[function.record];
+        let path = Path::new(covmap::DIRECTORY).join(&model.files[function.file]);
+        let file = report
+            .files
+            .get(&path)
+            .with_context(|| format!("no coverage for {}", path.display()))?;
+        for region in &function.regions {
+            let location = llvm_profparser::SourceLocation {
+                line_start: region.line_start as usize,
+                line_end: region.line_end as usize,
+                column_start: region.column_start as usize,
+                column_end: region.column_end as usize,
+            };
+            let expected = usize::try_from(record.counts[region.counter])?;
+            let actual = file.hits.get(&location).copied().unwrap_or_default();
+            ensure!(
+                actual == expected,
+                "{} region {location:?}: expected {expected}, got {actual}",
+                record.name
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run(llvm: &Llvm, args: &Args, seed: u64) -> Result<()> {
     let mut settings = Settings::new()
         .database(None)
@@ -147,7 +197,11 @@ fn run(llvm: &Llvm, args: &Args, seed: u64) -> Result<()> {
         }
         .expect("create profile scratch directory");
         let dir = last.insert(temp);
-        let checked = if args.inputs == 1 {
+        let checked = if args.coverage {
+            let (profile, model) = generate::draw_coverage(&tc);
+            check_coverage(dir.path(), &profile, &model)
+                .map_err(|err| format!("LLVM {} coverage: {err:#}", llvm.major))
+        } else if args.inputs == 1 {
             let (model, layout) = generate::draw(&tc, llvm.major, args.scenario, args.level);
             check_case(llvm, dir.path(), &model, &layout)
                 .map_err(|err| format!("LLVM {} {layout:?}: {err:#}", llvm.major))
@@ -181,7 +235,13 @@ fn run(llvm: &Llvm, args: &Args, seed: u64) -> Result<()> {
         anyhow::bail!("{}", panic_message(&*payload));
     }
     ensure!(cases > 0, "Hegel ran no cases");
-    let files = if args.inputs == 1 { 3 } else { args.inputs + 1 };
+    let files = if args.coverage {
+        2
+    } else if args.inputs == 1 {
+        3
+    } else {
+        args.inputs + 1
+    };
     println!(
         "LLVM {} passed {cases} cases ({} files)",
         llvm.major,

@@ -13,6 +13,7 @@ hegeltest = { version = "=0.49.15", features = ["static-engine"] }
 leb128 = "0.2"
 llvm_profparser = { path = "../llvm-profparser", default-features = false }
 md5 = "0.8"
+object = { version = "0.41", features = ["write"] }
 tempfile = "3"
 
 [profile.dev]
