@@ -76,10 +76,10 @@ fn draw_binary_ids(tc: &TestCase, major: u8) -> Vec<Vec<u8>> {
 
 /// Memory-operation value sites: each site holds zero or more observed sizes.
 fn draw_value_sites(tc: &TestCase) -> Vec<Vec<ValueEntry>> {
-    let sites = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+    let sites = tc.draw(gs::integers::<usize>().min_value(0).max_value(3));
     (0..sites)
         .map(|_| {
-            let entries = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+            let entries = tc.draw(gs::integers::<usize>().min_value(0).max_value(3));
             let mut site = (0..entries)
                 .map(|_| ValueEntry {
                     value: tc.draw(gs::integers::<u64>().max_value(1 << 16)),
@@ -102,10 +102,10 @@ fn draw_indirect_calls(
     names: &[String],
     allow_internal: bool,
 ) -> Vec<Vec<IndirectEntry>> {
-    let sites = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+    let sites = tc.draw(gs::integers::<usize>().min_value(0).max_value(3));
     (0..sites)
         .map(|_| {
-            let entries = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+            let entries = tc.draw(gs::integers::<usize>().min_value(0).max_value(3));
             let mut site = (0..entries)
                 .map(|_| {
                     let name = if allow_internal && tc.draw(gs::booleans()) {
@@ -169,7 +169,7 @@ pub fn draw(
         Scenario::NameOrder | Scenario::CounterOrder => 2,
         _ => 1,
     };
-    let n = tc.draw(gs::integers::<usize>().min_value(minimum).max_value(10));
+    let n = tc.draw(gs::integers::<usize>().min_value(minimum).max_value(16));
     let value_sites = || {
         if scenario == Scenario::ValueSites {
             draw_value_sites(tc)
@@ -279,7 +279,7 @@ pub fn draw_merge(
         Scenario::NameOrder | Scenario::CounterOrder => 2,
         _ => 1,
     };
-    let n = tc.draw(gs::integers::<usize>().min_value(minimum).max_value(6));
+    let n = tc.draw(gs::integers::<usize>().min_value(minimum).max_value(8));
     let mut shapes = Vec::new();
     for i in 0..n {
         let suffix = draw_name_suffix(tc);
@@ -293,7 +293,7 @@ pub fn draw_merge(
         let bitmap_len = draw_bitmap_len(tc, major);
         // Value site counts must line up across inputs; entries merge per site.
         let value_sites = if scenario == Scenario::ValueSites {
-            tc.draw(gs::integers::<usize>().min_value(0).max_value(2))
+            tc.draw(gs::integers::<usize>().min_value(0).max_value(3))
         } else {
             0
         };
@@ -341,10 +341,10 @@ pub fn draw_merge(
         shapes
             .iter()
             .map(|_| {
-                let sites = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+                let sites = tc.draw(gs::integers::<usize>().min_value(0).max_value(3));
                 (0..sites)
                     .map(|_| {
-                        let entries = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+                        let entries = tc.draw(gs::integers::<usize>().min_value(0).max_value(3));
                         let mut targets: Vec<Option<usize>> = (0..entries)
                             .map(|_| {
                                 if allow_internal && tc.draw(gs::booleans()) {
@@ -399,7 +399,7 @@ pub fn draw_merge(
                         mem_op_sizes: (0..*value_sites)
                             .map(|_| {
                                 let entries =
-                                    tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+                                    tc.draw(gs::integers::<usize>().min_value(0).max_value(3));
                                 let mut site = (0..entries)
                                     .map(|_| ValueEntry {
                                         value: tc.draw(gs::integers::<u64>().max_value(1 << 16)),
