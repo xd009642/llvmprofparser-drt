@@ -63,6 +63,23 @@ fn draw_name_blocks(tc: &TestCase) -> NameBlocks {
     }
 }
 
+/// Mix exact counter boundaries with uniform values so the top of the legal
+/// range is exercised rather than left to chance.
+fn draw_count(tc: &TestCase, max_count: u64) -> u64 {
+    if tc.draw(gs::booleans()) {
+        tc.draw(gs::sampled_from(&[
+            0,
+            1,
+            2,
+            max_count / 2,
+            max_count - 1,
+            max_count,
+        ]))
+    } else {
+        tc.draw(gs::integers::<u64>().max_value(max_count))
+    }
+}
+
 /// GPU uniform counters exist from raw v11 (LLVM 23).
 fn draw_uniform_counters(tc: &TestCase, major: u8) -> bool {
     major >= 23 && tc.draw(gs::booleans())
@@ -203,14 +220,14 @@ pub fn draw(
         }
         let counts = || {
             let len = tc.draw(gs::sampled_from(&COUNTER_LENGTHS));
-            gs::vecs(gs::integers::<u64>().max_value(max_count))
-                .min_size(len)
-                .max_size(len)
+            (0..len)
+                .map(|_| draw_count(tc, max_count))
+                .collect::<Vec<_>>()
         };
         records.push(Record {
             name: name.clone(),
             hash,
-            counts: tc.draw(counts()),
+            counts: counts(),
             bitmap_bytes: draw_bitmap(tc, major),
             mem_op_sizes: value_sites(),
             indirect_callsites: Vec::new(),
@@ -219,7 +236,7 @@ pub fn draw(
             records.push(Record {
                 name,
                 hash: hash ^ 1,
-                counts: tc.draw(counts()),
+                counts: counts(),
                 bitmap_bytes: draw_bitmap(tc, major),
                 mem_op_sizes: value_sites(),
                 indirect_callsites: Vec::new(),
