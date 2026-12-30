@@ -1,0 +1,13 @@
+# Expected regression outcomes for scripts/regression.sh.
+#
+# One entry per known, intentional disagreement, formatted as:
+#     <scenario> <level> <mode> <llvm-major>
+# where <level> is one of `random front-end ir csir`, <mode> is `single` or
+# `merge`, and <major> is an LLVM major. Comments and blank lines are ignored.
+#
+# Keep this list empty while the differential checker is green. Add an entry
+# only while a parser bug is still being fixed; regression.sh exits non-zero if
+# an entry here passes, so the manifest cannot silently go stale.
+#
+# Example:
+#   standard ir single 11
