@@ -46,6 +46,9 @@ struct Args {
     /// Restrict generation to one instrumentation level (default random).
     #[arg(long, value_enum)]
     level: Option<Level>,
+    /// Generate and merge this many profiles per case (default checks single files).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=8))]
+    inputs: u64,
     /// Keep the last case per LLVM major under a new directory.
     #[arg(long)]
     save: Option<PathBuf>,
@@ -94,6 +97,35 @@ fn check_case(llvm: &Llvm, dir: &Path, model: &Profile, layout: &Layout) -> Resu
     Ok(())
 }
 
+/// Merge several generated profiles and compare LLVM's answer with
+/// `llvm_profparser::merge_profiles`. Counter sums are kept well below the
+/// saturation boundary, so any disagreement is structural.
+fn check_merge(llvm: &Llvm, dir: &Path, profiles: &[Profile], layouts: &[Layout]) -> Result<()> {
+    ensure!(
+        profiles.len() == layouts.len(),
+        "{} profiles but {} layouts",
+        profiles.len(),
+        layouts.len()
+    );
+    let mut raw = Vec::new();
+    for (i, (profile, layout)) in profiles.iter().zip(layouts).enumerate() {
+        let path = dir.join(format!("merge{i}.profraw"));
+        fs::write(&path, layout.profraw(llvm.major, profile)?)?;
+        raw.push(path);
+    }
+    let inputs: Vec<&Path> = raw.iter().map(PathBuf::as_path).collect();
+    let merged = dir.join("merged.profdata");
+    llvm.merge(&inputs, &merged, "-binary")?;
+    let reference = llvm.read(&merged, &dir.join("merged.profdata.llvm.txt"))?;
+    let parsed = panic::catch_unwind(|| llvm_profparser::merge_profiles(&inputs))
+        .map_err(|e| anyhow::anyhow!("llvm-profparser panicked: {}", panic_message(&*e)))?
+        .context("merging with llvm-profparser")?;
+    let actual = Profile::from_parser(&parsed).context("invalid llvm-profparser record")?;
+    reference
+        .compare(&actual)
+        .context("LLVM and llvm-profparser disagree on the merged profile")
+}
+
 fn run(llvm: &Llvm, args: &Args, seed: u64) -> Result<()> {
     let mut settings = Settings::new()
         .database(None)
@@ -107,7 +139,6 @@ fn run(llvm: &Llvm, args: &Args, seed: u64) -> Result<()> {
     let mut cases = 0;
     let mut last = None;
     let mut runner = Hegel::new(|tc| {
-        let (model, layout) = generate::draw(&tc, llvm.major, args.scenario, args.level);
         // Fresh files prevent a failed merge from leaving a previous
         // case's indexed data next to the current text and raw files.
         let temp = match &args.save {
@@ -116,8 +147,23 @@ fn run(llvm: &Llvm, args: &Args, seed: u64) -> Result<()> {
         }
         .expect("create profile scratch directory");
         let dir = last.insert(temp);
-        if let Err(err) = check_case(llvm, dir.path(), &model, &layout) {
-            panic!("LLVM {} {layout:?}: {err:#}", llvm.major);
+        let checked = if args.inputs == 1 {
+            let (model, layout) = generate::draw(&tc, llvm.major, args.scenario, args.level);
+            check_case(llvm, dir.path(), &model, &layout)
+                .map_err(|err| format!("LLVM {} {layout:?}: {err:#}", llvm.major))
+        } else {
+            let (models, layouts) = generate::draw_merge(
+                &tc,
+                llvm.major,
+                args.scenario,
+                args.level,
+                args.inputs as usize,
+            );
+            check_merge(llvm, dir.path(), &models, &layouts)
+                .map_err(|err| format!("LLVM {} {layouts:?}: {err:#}", llvm.major))
+        };
+        if let Err(err) = checked {
+            panic!("{err}");
         }
         cases += 1;
     })
@@ -135,10 +181,11 @@ fn run(llvm: &Llvm, args: &Args, seed: u64) -> Result<()> {
         anyhow::bail!("{}", panic_message(&*payload));
     }
     ensure!(cases > 0, "Hegel ran no cases");
+    let files = if args.inputs == 1 { 3 } else { args.inputs + 1 };
     println!(
         "LLVM {} passed {cases} cases ({} files)",
         llvm.major,
-        cases * 3
+        cases * files
     );
     Ok(())
 }

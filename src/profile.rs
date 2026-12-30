@@ -1,5 +1,5 @@
 //! The instrumentation data common to all three representations.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use llvm_profparser::instrumentation_profile::types::InstrumentationProfile;
 use std::fmt::Write;
 
@@ -12,15 +12,27 @@ pub enum Level {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ValueEntry {
+    pub value: u64,
+    pub count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Record {
     pub name: String,
     pub hash: u64,
     pub counts: Vec<u64>,
+    /// MC/DC test-vector bytes, empty when the function has no bitmap.
+    pub bitmap_bytes: Vec<u8>,
+    /// One entry list per memory-operation value site; empty without value data.
+    pub mem_op_sizes: Vec<Vec<ValueEntry>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
     pub level: Level,
+    /// The first counter is the function-entry block (LLVM 12+).
+    pub entry_first: bool,
     pub records: Vec<Record>,
 }
 
@@ -29,17 +41,70 @@ pub fn name_ref(name: &str) -> u64 {
     u64::from_le_bytes(digest[..8].try_into().expect("MD5 has 16 bytes"))
 }
 
+/// Parse a counter, bitmap length or bitmap byte. LLVM writes lengths in
+/// decimal and bytes as `0x..`; the parser's text reader also accepts other
+/// radixes, so mirror that tolerance in the independent decoder.
+/// LLVM orders a value site by count descending, then value ascending.
+pub fn canonicalize_site(site: &mut [ValueEntry]) {
+    site.sort_unstable_by_key(|entry| (std::cmp::Reverse(entry.count), entry.value));
+}
+
+fn parse_uint(text: &str) -> Result<u64> {
+    let text = text.trim();
+    let (radix, digits) =
+        if let Some(digits) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            (16, digits)
+        } else if let Some(digits) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+            (2, digits)
+        } else if let Some(digits) = text.strip_prefix("0o") {
+            (8, digits)
+        } else {
+            (10, text)
+        };
+    u64::from_str_radix(digits, radix).with_context(|| format!("invalid integer {text:?}"))
+}
+
 impl Profile {
     pub fn proftext(&self) -> String {
-        let mut out = String::from(match self.level {
+        let mut out = String::new();
+        if self.entry_first {
+            out.push_str(":entry_first\n");
+        }
+        out.push_str(match self.level {
             Level::FrontEnd => "",
             Level::Ir => ":ir\n",
             Level::CsIr => ":csir\n",
         });
-        for Record { name, hash, counts } in &self.records {
+        for Record {
+            name,
+            hash,
+            counts,
+            bitmap_bytes,
+            mem_op_sizes,
+        } in &self.records
+        {
             writeln!(out, "{name}\n{hash}\n{}", counts.len()).expect("write to String");
             for count in counts {
                 writeln!(out, "{count}").expect("write to String");
+            }
+            if !bitmap_bytes.is_empty() {
+                writeln!(out, "${}", bitmap_bytes.len()).expect("write to String");
+                for byte in bitmap_bytes {
+                    writeln!(out, "0x{byte:02x}").expect("write to String");
+                }
+            }
+            if !mem_op_sizes.is_empty() {
+                // One value kind (IPVK_MemOPSize), then per-site entry counts
+                // and `size:count` pairs, matching LLVM's text layout.
+                writeln!(out, "1").expect("write to String");
+                writeln!(out, "1").expect("write to String");
+                writeln!(out, "{}", mem_op_sizes.len()).expect("write to String");
+                for site in mem_op_sizes {
+                    writeln!(out, "{}", site.len()).expect("write to String");
+                    for entry in site {
+                        writeln!(out, "{}:{}", entry.value, entry.count).expect("write to String");
+                    }
+                }
             }
             out.push('\n');
         }
@@ -47,23 +112,36 @@ impl Profile {
     }
 
     /// Decode llvm-profdata merge -text independently of the parser under test.
-    /// The generator emits only counter profiles, so unexpected sections are errors.
+    /// The generator emits counter and MC/DC sections, so other sections are errors.
     pub fn from_llvm(text: &str) -> Result<Self> {
         let mut lines = text
             .lines()
             .filter(|s| !s.is_empty() && !s.starts_with('#'))
             .peekable();
-        let level = match lines.peek() {
-            Some(&":ir") => {
-                lines.next();
-                Level::Ir
+        let mut level = Level::FrontEnd;
+        let mut entry_first = false;
+        while let Some(&tag) = lines.peek() {
+            match tag {
+                ":ir" => {
+                    lines.next();
+                    level = Level::Ir;
+                }
+                ":csir" => {
+                    lines.next();
+                    level = Level::CsIr;
+                }
+                ":entry_first" => {
+                    lines.next();
+                    entry_first = true;
+                }
+                ":not_entry_first" => {
+                    lines.next();
+                    entry_first = false;
+                }
+                _ if tag.starts_with(':') => bail!("unexpected LLVM tag {tag}"),
+                _ => break,
             }
-            Some(&":csir") => {
-                lines.next();
-                Level::CsIr
-            }
-            _ => Level::FrontEnd,
-        };
+        }
         let mut records = Vec::new();
         while let Some(name) = lines.next() {
             ensure!(!name.starts_with(':'), "unexpected LLVM tag {name}");
@@ -71,25 +149,74 @@ impl Profile {
             let n: usize = lines.next().context("missing counter length")?.parse()?;
             let mut counts = Vec::new();
             for _ in 0..n {
-                counts.push(lines.next().context("missing counter")?.parse()?);
+                counts.push(parse_uint(lines.next().context("missing counter")?)?);
             }
             ensure!(n > 0, "empty counter vector for {name}");
+            let mut bitmap_bytes = Vec::new();
+            if let Some(len) = lines.peek().and_then(|line| line.strip_prefix('$')) {
+                lines.next();
+                let len =
+                    usize::try_from(parse_uint(len)?).context("bitmap length out of range")?;
+                for _ in 0..len {
+                    let byte = lines.next().context("missing bitmap byte")?;
+                    bitmap_bytes
+                        .push(u8::try_from(parse_uint(byte)?).context("bitmap byte out of range")?);
+                }
+            }
+            let mut mem_op_sizes = Vec::new();
+            if lines
+                .peek()
+                .is_some_and(|line| line.starts_with(|c: char| c.is_ascii_digit()))
+            {
+                let kinds = usize::try_from(parse_uint(lines.next().expect("value kind count"))?)
+                    .context("value kind count out of range")?;
+                for _ in 0..kinds {
+                    let kind = parse_uint(lines.next().context("missing value kind")?)?;
+                    ensure!(kind == 1, "unexpected value kind {kind}");
+                    let sites = usize::try_from(parse_uint(
+                        lines.next().context("missing value site count")?,
+                    )?)
+                    .context("value site count out of range")?;
+                    for _ in 0..sites {
+                        let entries = usize::try_from(parse_uint(
+                            lines.next().context("missing value entry count")?,
+                        )?)
+                        .context("value entry count out of range")?;
+                        let mut site = Vec::with_capacity(entries);
+                        for _ in 0..entries {
+                            let entry = lines.next().context("missing value entry")?;
+                            let (value, count) = entry
+                                .split_once(':')
+                                .context("value entry is not `value:count`")?;
+                            site.push(ValueEntry {
+                                value: parse_uint(value)?,
+                                count: parse_uint(count)?,
+                            });
+                        }
+                        canonicalize_site(&mut site);
+                        mem_op_sizes.push(site);
+                    }
+                }
+            }
             records.push(Record {
                 name: name.into(),
                 hash,
                 counts,
+                bitmap_bytes,
+                mem_op_sizes,
             });
         }
         ensure!(!records.is_empty(), "LLVM produced no records");
-        Ok(Self { level, records })
+        Ok(Self {
+            level,
+            entry_first,
+            records,
+        })
     }
 
     pub fn from_parser(parsed: &InstrumentationProfile) -> Result<Self> {
         ensure!(
-            !parsed.is_entry_first()
-                && !parsed.has_memory_profile()
-                && !parsed.is_byte_coverage()
-                && !parsed.fn_entry_only(),
+            !parsed.has_memory_profile() && !parsed.is_byte_coverage() && !parsed.fn_entry_only(),
             "unexpected instrumentation flags"
         );
         let level = match (
@@ -108,17 +235,41 @@ impl Profile {
                 record.name_hash == Some(name_ref(name)),
                 "incorrect name hash for {name:?}"
             );
-            ensure!(
-                record.record.data.is_none(),
-                "unexpected value data for {name:?}"
-            );
+            let mut mem_op_sizes = Vec::new();
+            if let Some(data) = &record.record.data {
+                ensure!(
+                    data.indirect_callsites.is_empty(),
+                    "unexpected indirect value data for {name:?}"
+                );
+                mem_op_sizes = data
+                    .mem_op_sizes
+                    .iter()
+                    .map(|site| {
+                        let mut entries: Vec<ValueEntry> = site
+                            .iter()
+                            .map(|entry| ValueEntry {
+                                value: entry.value,
+                                count: entry.count,
+                            })
+                            .collect();
+                        canonicalize_site(&mut entries);
+                        entries
+                    })
+                    .collect();
+            }
             records.push(Record {
                 name: name.into(),
                 hash: record.hash.context("missing function hash")?,
                 counts: record.counts().to_vec(),
+                bitmap_bytes: record.record.bitmap_bytes.clone(),
+                mem_op_sizes,
             });
         }
-        Ok(Self { level, records })
+        Ok(Self {
+            level,
+            entry_first: parsed.is_entry_first(),
+            records,
+        })
     }
 
     /// Indexed files are hash tables. Preserve duplicate records and counter order
@@ -129,6 +280,12 @@ impl Profile {
             "expected {:?}, got {:?}",
             self.level,
             actual.level
+        );
+        ensure!(
+            self.entry_first == actual.entry_first,
+            "expected entry-first {}, got {}",
+            self.entry_first,
+            actual.entry_first
         );
         let mut expected = self.records.iter().collect::<Vec<_>>();
         expected.sort_unstable();

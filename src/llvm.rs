@@ -83,20 +83,24 @@ pub struct Llvm<'a> {
 }
 
 impl Llvm<'_> {
-    fn merge(&self, input: &Path, output: &Path, format: &str) -> Result<()> {
+    pub(crate) fn merge(&self, inputs: &[&Path], output: &Path, format: &str) -> Result<()> {
         // LLVM 11 needs a real output file even for -text, and the indexed
         // writer seeks back to patch the header on all versions.
         let result = Command::new(self.binary)
             .args(["merge", "-num-threads=1", format, "-o"])
             .arg(output)
-            .arg(input)
+            .args(inputs)
             .output()
             .with_context(|| format!("running {}", self.binary.display()))?;
         ensure!(
             result.status.success() && result.stderr.is_empty(),
             "LLVM {} merge {format} {} ({}): {}",
             self.major,
-            input.display(),
+            inputs
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
             result.status,
             String::from_utf8_lossy(&result.stderr)
         );
@@ -104,11 +108,11 @@ impl Llvm<'_> {
     }
 
     pub fn write_indexed(&self, text: &Path, indexed: &Path) -> Result<()> {
-        self.merge(text, indexed, "-binary")
+        self.merge(&[text], indexed, "-binary")
     }
 
     pub fn read(&self, path: &Path, scratch: &Path) -> Result<Profile> {
-        self.merge(path, scratch, "-text")?;
+        self.merge(&[path], scratch, "-text")?;
         Profile::from_llvm(&fs::read_to_string(scratch)?)
     }
 }

@@ -1,9 +1,41 @@
 use crate::{
-    profile::{Level, Profile, Record},
+    profile::{Level, Profile, Record, ValueEntry, canonicalize_site},
     raw::Layout,
 };
 use clap::ValueEnum;
 use hegel::{TestCase, generators as gs};
+
+/// VARIANT_MASK_INSTR_ENTRY is not read by llvm-profparser yet, so drawing
+/// entry-first would fail every LLVM 12+ case. Flip once the reader fix lands;
+/// see "Open findings" in USAGE.md.
+const ENABLE_ENTRY_FIRST: bool = false;
+
+/// MC/DC bitmaps landed in LLVM 18 (raw v9, indexed v11). Earlier majors cannot
+/// represent them, so the field stays empty there.
+fn draw_bitmap(tc: &TestCase, major: u8) -> Vec<u8> {
+    if major < 18 || !tc.draw(gs::booleans()) {
+        return Vec::new();
+    }
+    tc.draw(gs::vecs(gs::integers::<u8>()).min_size(1).max_size(4))
+}
+
+/// Memory-operation value sites: each site holds zero or more observed sizes.
+fn draw_value_sites(tc: &TestCase) -> Vec<Vec<ValueEntry>> {
+    let sites = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+    (0..sites)
+        .map(|_| {
+            let entries = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+            let mut site = (0..entries)
+                .map(|_| ValueEntry {
+                    value: tc.draw(gs::integers::<u64>().max_value(1 << 16)),
+                    count: tc.draw(gs::integers::<u64>().max_value(1 << 16)),
+                })
+                .collect::<Vec<_>>();
+            canonicalize_site(&mut site);
+            site
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum, PartialEq, Eq)]
 pub enum Scenario {
@@ -18,6 +50,9 @@ pub enum Scenario {
     NameOrder,
     /// Include structural variants of the same function.
     SharedName,
+    /// Include memory-operation value sites.
+    #[value(name = "value-sites")]
+    ValueSites,
 }
 
 pub fn draw(
@@ -28,6 +63,8 @@ pub fn draw(
 ) -> (Profile, Layout) {
     let level = level
         .unwrap_or_else(|| tc.draw(gs::sampled_from(&[Level::FrontEnd, Level::Ir, Level::CsIr])));
+    // LLVM only understands the entry-first variant bit from LLVM 12 on.
+    let entry_first = ENABLE_ENTRY_FIRST && major >= 12 && tc.draw(gs::booleans());
     // RawInstrProfReader::MaxCounterValue in LLVM 18+ rejects larger counts.
     // getInstrMaxCountValue reserves the top two values on older releases.
     let max_count = if major >= 18 { 1 << 56 } else { u64::MAX - 2 };
@@ -36,6 +73,13 @@ pub fn draw(
         _ => 1,
     };
     let n = tc.draw(gs::integers::<usize>().min_value(minimum).max_value(10));
+    let value_sites = || {
+        if scenario == Scenario::ValueSites {
+            draw_value_sites(tc)
+        } else {
+            Vec::new()
+        }
+    };
     let mut records = Vec::new();
     for i in 0..n {
         // A nonnumeric prefix avoids the optional value-profile grammar and
@@ -60,12 +104,16 @@ pub fn draw(
             name: name.clone(),
             hash,
             counts: tc.draw(counts()),
+            bitmap_bytes: draw_bitmap(tc, major),
+            mem_op_sizes: value_sites(),
         });
         if scenario == Scenario::SharedName && i == 0 {
             records.push(Record {
                 name,
                 hash: hash ^ 1,
                 counts: tc.draw(counts()),
+                bitmap_bytes: draw_bitmap(tc, major),
+                mem_op_sizes: value_sites(),
             });
         }
     }
@@ -93,5 +141,138 @@ pub fn draw(
             order
         },
     };
-    (Profile { level, records }, layout)
+    (
+        Profile {
+            level,
+            entry_first,
+            records,
+        },
+        layout,
+    )
+}
+
+/// Draw several profiles over one function set so merging them must combine
+/// the same names, structural hashes and counters. Counters and raw layouts
+/// vary per input; the level, entry-first flag and counter lengths do not.
+/// A single-failure merge (e.g. a counter-length mismatch) is a separate test.
+pub fn draw_merge(
+    tc: &TestCase,
+    major: u8,
+    scenario: Scenario,
+    level: Option<Level>,
+    inputs: usize,
+) -> (Vec<Profile>, Vec<Layout>) {
+    let level = level
+        .unwrap_or_else(|| tc.draw(gs::sampled_from(&[Level::FrontEnd, Level::Ir, Level::CsIr])));
+    let entry_first = ENABLE_ENTRY_FIRST && major >= 12 && tc.draw(gs::booleans());
+    // Keep sums far from the saturation boundary so merge semantics do not
+    // depend on the LLVM release's MaxCounterValue.
+    let max_count = 1u64 << 32;
+    let minimum = match scenario {
+        Scenario::NameOrder | Scenario::CounterOrder => 2,
+        _ => 1,
+    };
+    let n = tc.draw(gs::integers::<usize>().min_value(minimum).max_value(6));
+    let mut shapes = Vec::new();
+    for i in 0..n {
+        let suffix = tc.draw(
+            gs::text()
+                .alphabet("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.$:-/")
+                .max_size(48),
+        );
+        let name = format!("f{i}_{suffix}");
+        let mut hash = tc.draw(gs::integers::<u64>().max_value((1 << 60) - 1));
+        if level == Level::CsIr && tc.draw(gs::booleans()) {
+            hash |= 1 << 60;
+        }
+        let counter_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(8));
+        // Bitmap lengths must match across inputs for merge; content varies.
+        let bitmap_len = if major >= 18 && tc.draw(gs::booleans()) {
+            tc.draw(gs::integers::<usize>().min_value(1).max_value(4))
+        } else {
+            0
+        };
+        // Value site counts must line up across inputs; entries merge per site.
+        let value_sites = if scenario == Scenario::ValueSites {
+            tc.draw(gs::integers::<usize>().min_value(0).max_value(2))
+        } else {
+            0
+        };
+        shapes.push((name.clone(), hash, counter_len, bitmap_len, value_sites));
+        if scenario == Scenario::SharedName && i == 0 {
+            shapes.push((name, hash ^ 1, counter_len, bitmap_len, value_sites));
+        }
+    }
+    let profiles = (0..inputs)
+        .map(|_| Profile {
+            level,
+            entry_first,
+            records: shapes
+                .iter()
+                .map(
+                    |(name, hash, counter_len, bitmap_len, value_sites)| Record {
+                        name: name.clone(),
+                        hash: *hash,
+                        counts: tc.draw(
+                            gs::vecs(gs::integers::<u64>().max_value(max_count))
+                                .min_size(*counter_len)
+                                .max_size(*counter_len),
+                        ),
+                        bitmap_bytes: if *bitmap_len == 0 {
+                            Vec::new()
+                        } else {
+                            tc.draw(
+                                gs::vecs(gs::integers::<u8>())
+                                    .min_size(*bitmap_len)
+                                    .max_size(*bitmap_len),
+                            )
+                        },
+                        mem_op_sizes: (0..*value_sites)
+                            .map(|_| {
+                                let entries =
+                                    tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+                                let mut site = (0..entries)
+                                    .map(|_| ValueEntry {
+                                        value: tc.draw(gs::integers::<u64>().max_value(1 << 16)),
+                                        count: tc.draw(gs::integers::<u64>().max_value(1 << 16)),
+                                    })
+                                    .collect::<Vec<_>>();
+                                canonicalize_site(&mut site);
+                                site
+                            })
+                            .collect(),
+                    },
+                )
+                .collect(),
+        })
+        .collect();
+    let order: Vec<_> = (0..shapes.len()).collect();
+    let layouts = (0..inputs)
+        .map(|_| {
+            // Shrink towards a real reorder, including for two functions.
+            let reordered = || {
+                let mut shuffled = tc.draw(gs::permutations(&order));
+                if shuffled == order {
+                    shuffled.swap(0, 1);
+                }
+                shuffled
+            };
+            Layout {
+                is_32_bit: scenario == Scenario::Raw32,
+                big_endian: tc.draw(gs::booleans()),
+                compress: tc.draw(gs::booleans()),
+                counter_order: if scenario == Scenario::CounterOrder {
+                    reordered()
+                } else {
+                    order.clone()
+                },
+                name_order: if scenario == Scenario::NameOrder {
+                    reordered()
+                } else {
+                    order.clone()
+                },
+            }
+        })
+        .collect();
+    (profiles, layouts)
 }

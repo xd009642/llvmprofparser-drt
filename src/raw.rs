@@ -1,6 +1,6 @@
 //! Generalizes the raw test builders in llvm-profparser's raw_profile.rs.
 //! Layout follows llvm/include/llvm/ProfileData/InstrProfData.inc.
-use crate::profile::{Level, Profile, name_ref};
+use crate::profile::{Level, Profile, ValueEntry, name_ref};
 use flate2::{Compression, write::ZlibEncoder};
 use std::io::{self, Write};
 
@@ -50,11 +50,15 @@ impl Layout {
 
     pub fn profraw(&self, major: u8, profile: &Profile) -> io::Result<Vec<u8>> {
         let v = version(major);
-        let flags = match profile.level {
-            Level::FrontEnd => 0,
+        let mut flags = match profile.level {
+            Level::FrontEnd => 0u64,
             Level::Ir => 1 << 56,
             Level::CsIr => 3 << 56,
         };
+        // VARIANT_MASK_INSTR_ENTRY (LLVM 12+).
+        if profile.entry_first {
+            flags |= 1 << 58;
+        }
         let magic = u64::from_be_bytes(if self.is_32_bit {
             *b"\xfflprofR\x81"
         } else {
@@ -84,6 +88,22 @@ impl Layout {
             offsets[i] = counters.len();
             counters.extend(profile.records[i].counts.iter().copied().flat_map(word));
         }
+        // MC/DC bitmaps are per record and stay in record order. Raw v9
+        // (LLVM 18) is the first version with a bitmap section.
+        assert!(
+            v >= 9 || profile.records.iter().all(|r| r.bitmap_bytes.is_empty()),
+            "raw v{v} has no bitmap section"
+        );
+        let mut bitmaps = Vec::new();
+        let mut bitmap_offsets = vec![0; n];
+        for (i, record) in profile.records.iter().enumerate() {
+            bitmap_offsets[i] = bitmaps.len();
+            bitmaps.extend_from_slice(&record.bitmap_bytes);
+        }
+        let bitmap_padding = bitmaps.len().next_multiple_of(8) - bitmaps.len();
+        // Bitmap pointers are relative to the bitmap section, which follows
+        // the counter section.
+        let bitmap_delta = delta + counters.len();
 
         let mut header = vec![magic, v | flags];
         if v >= 7 {
@@ -91,14 +111,14 @@ impl Layout {
         }
         header.extend([n as u64, 0, (counters.len() / 8) as u64, 0]);
         if v >= 9 {
-            header.extend([0; 2]); // bitmap size and padding
+            header.extend([bitmaps.len() as u64, bitmap_padding as u64]);
         }
         if v >= 11 {
             header.extend([0; 3]); // uniform counters
         }
         header.extend([names.len() as u64, delta as u64]);
         if v >= 9 {
-            header.push(0); // BitmapDelta
+            header.push(bitmap_delta as u64); // BitmapDelta
         }
         header.push(0); // NamesDelta
         if v >= 10 {
@@ -107,29 +127,70 @@ impl Layout {
         header.push(if v >= 10 { 2 } else { 1 }); // ValueKindLast
 
         let mut out: Vec<_> = header.into_iter().flat_map(word).collect();
+        let u32_bytes = |x: u32| {
+            if self.big_endian {
+                u32::to_be_bytes(x)
+            } else {
+                u32::to_le_bytes(x)
+            }
+        };
+        let pointer = |x: u64| -> Vec<u8> {
+            if self.is_32_bit {
+                u32_bytes(u32::try_from(x).expect("bounded profile size")).to_vec()
+            } else {
+                word(x).to_vec()
+            }
+        };
+        // A value-profile block: `total_size`, kind count, then per kind the
+        // site count, one byte per site and the (value, count) pairs.
+        let value_blob = |sites: &[Vec<ValueEntry>]| -> Vec<u8> {
+            if sites.is_empty() {
+                return Vec::new();
+            }
+            let counts: Vec<u8> = sites
+                .iter()
+                .map(|site| u8::try_from(site.len()).expect("bounded value entries"))
+                .collect();
+            let padding = counts.len().next_multiple_of(8) - counts.len();
+            let entries: usize = sites.iter().map(Vec::len).sum();
+            let size = 4 + 4 + 4 + 4 + counts.len() + padding + entries * 16;
+            let mut blob = Vec::with_capacity(size);
+            blob.extend(u32_bytes(size as u32));
+            blob.extend(u32_bytes(1)); // One kind
+            blob.extend(u32_bytes(1)); // IPVK_MemOPSize
+            blob.extend(u32_bytes(sites.len() as u32));
+            blob.extend(&counts);
+            blob.resize(blob.len() + padding, 0);
+            for site in sites {
+                for entry in site {
+                    blob.extend(word(entry.value));
+                    blob.extend(word(entry.count));
+                }
+            }
+            blob
+        };
         for (i, record) in profile.records.iter().enumerate() {
             let start = out.len();
             out.extend(word(name_ref(&record.name)));
             out.extend(word(record.hash));
             // Before v8 CounterPtr was absolute. From v8 it is relative
             // to this record, while CountersDelta is relative to record 0.
-            let base = if v >= 8 { i * record_size } else { 0 };
-            let ptr = delta + offsets[i] - base;
-            let u32_bytes = |x| {
-                if self.big_endian {
-                    u32::to_be_bytes(x)
-                } else {
-                    u32::to_le_bytes(x)
-                }
-            };
-            if self.is_32_bit {
-                out.extend(u32_bytes(ptr.try_into().expect("bounded profile size")));
-            } else {
-                out.extend(word(ptr as u64));
+            let base = if v >= 8 { (i * record_size) as u64 } else { 0 };
+            out.extend(pointer(delta as u64 + offsets[i] as u64 - base));
+            if v >= 11 {
+                out.extend(pointer(0)); // UniformCounterPtr
             }
-            // Optional uniform/bitmap pointers, FunctionPointer and Values.
-            let pointers = 2 + usize::from(v >= 9) + usize::from(v >= 11);
-            out.resize(out.len() + pointers * if self.is_32_bit { 4 } else { 8 }, 0);
+            if v >= 9 {
+                // Functions without MC/DC have no usable bitmap pointer.
+                let ptr = if record.bitmap_bytes.is_empty() {
+                    0
+                } else {
+                    bitmap_delta as u64 + bitmap_offsets[i] as u64 - base
+                };
+                out.extend(pointer(ptr)); // BitmapPtr
+            }
+            out.extend(pointer(0)); // FunctionPointer
+            out.extend(pointer(0)); // Values
             out.extend(u32_bytes(
                 record
                     .counts
@@ -137,11 +198,51 @@ impl Layout {
                     .try_into()
                     .expect("bounded counter count"),
             ));
-            // Zero value sites, device wave size, bitmap length and ABI padding.
+            // NumValueSites: indirect call sites, memory-operation sites,
+            // vtable sites from v10, then the device wave size from v11.
+            let u16_bytes = |x: u16| {
+                if self.big_endian {
+                    x.to_be_bytes()
+                } else {
+                    x.to_le_bytes()
+                }
+            };
+            out.extend(u16_bytes(0)); // Indirect call sites
+            out.extend(u16_bytes(
+                record
+                    .mem_op_sizes
+                    .len()
+                    .try_into()
+                    .expect("bounded value sites"),
+            ));
+            if v >= 10 {
+                out.extend(u16_bytes(0)); // Vtable sites
+            }
+            if v >= 11 {
+                out.extend(u16_bytes(0)); // OffloadDeviceWaveSize
+            }
+            if v >= 9 {
+                out.resize(out.len().next_multiple_of(4), 0);
+                out.extend(u32_bytes(
+                    record
+                        .bitmap_bytes
+                        .len()
+                        .try_into()
+                        .expect("bounded bitmap length"),
+                ));
+            }
             out.resize(start + record_size, 0);
         }
         out.extend(counters);
+        if v >= 9 {
+            out.extend(&bitmaps);
+            out.resize(out.len() + bitmap_padding, 0);
+        }
         out.extend(names);
+        out.resize(out.len().next_multiple_of(8), 0);
+        for record in &profile.records {
+            out.extend(value_blob(&record.mem_op_sizes));
+        }
         out.resize(out.len().next_multiple_of(8), 0);
         Ok(out)
     }
