@@ -164,3 +164,13 @@ cargo run --locked -- --llvm 23 --scenario value-sites --cases 1 --seed 1 --no-s
 # case.profdata: llvm-profparser disagrees with LLVM: expected ... mem_op_sizes: [...]
 # got ... mem_op_sizes: []
 ```
+
+### A negative coverage expression wraps instead of clamping
+
+A subtract expression whose left counter is smaller than its right counter
+produces a huge wrapped count in `CoverageMapping::generate_report`. LLVM
+clamps the region count: for counters `4` and `10`, `llvm-cov export` reports
+`9223372036854775807` (the exported `functions[].regions` count) while the
+parser reports `18446744073709551610`. The generated `--coverage` cases keep
+subtraction operands ordered so the default run does not hit this; a case with
+reversed operands reproduces it.
